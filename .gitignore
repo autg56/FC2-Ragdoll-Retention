@@ -1,0 +1,18 @@
+# Deny by default. Deliberately list each project file that can be staged.
+*
+!/.gitignore
+!/.gitattributes
+!/README.md
+!/ROADMAP.md
+!/docs/
+!/docs/FEATURES.md
+!/docs/INTEGRATION.md
+!/docs/vehicles.csv
+!/src/
+!/src/ragdoll_retention.lua.in
+!/tools/
+!/tools/build.py
+!/tools/check.py
+!/tests/
+!/tests/regression.lua
+!/tests/test_build.py

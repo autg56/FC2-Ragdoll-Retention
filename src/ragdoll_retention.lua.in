@@ -1,0 +1,3386 @@
+-- FC2 0.32 guarded vehicle impulse experiment
+local fcse = require("fcse")
+local mem = fcse.mem
+local TAG = "RAGRET 0.32"
+local function log(s) fcse.log(TAG .. " " .. s) end
+local function hex(n) return string.format("%08X", tonumber(n) or 0) end
+local function addr(n) return tonumber(n) or 0 end
+local function bytes(h) return (h:gsub("%x%x", function(p) return string.char(tonumber(p,16)) end)) end
+local function finite(x) return type(x)=="number" and x==x and math.abs(x)<10000000 end
+
+-- FCSE's FFI reads are raw; pcall alone cannot catch invalid memory access.
+-- Reject inaccessible, uncommitted or guard pages before dynamic reads/writes.
+-- This reduces but cannot eliminate races if another thread frees memory.
+local ffi = require("ffi")
+local ok, err = pcall(ffi.cdef, [[
+typedef struct {
+  void *BaseAddress; void *AllocationBase; uint32_t AllocationProtect;
+  size_t RegionSize; uint32_t State; uint32_t Protect; uint32_t Type;
+} fc2rag_mbi32;
+size_t __stdcall VirtualQuery(const void *address, fc2rag_mbi32 *info, size_t length);
+]])
+local mbi, mbisz, vquery
+if ok then
+    ok, err = pcall(function()
+        mbi = ffi.new("fc2rag_mbi32[1]")
+        mbisz = ffi.sizeof(mbi)
+        assert(mbisz==28, "not Windows 32-bit VirtualQuery layout")
+        vquery = ffi.C.VirtualQuery
+    end)
+end
+if not ok then log("DISABLED: memory guard unavailable: " .. tostring(err)); return end
+
+local function accessible(p, n, write)
+    if p < 0x10000 or p+n > 0x100000000 or n<=0 then return false end
+    if tonumber(vquery(ffi.cast("const void*", p),mbi,mbisz)) ~= mbisz then return false end
+    local m=mbi[0]
+    local prot=tonumber(m.Protect)
+    if tonumber(m.State)~=0x1000 or prot==0 or math.floor(prot/256)%2==1 then return false end
+    local low=prot%256
+    local readable = low==2 or low==4 or low==8 or low==0x20 or low==0x40 or low==0x80
+    local writable = low==4 or low==8 or low==0x40 or low==0x80
+    local start=tonumber(ffi.cast("uintptr_t",m.BaseAddress))
+    return readable and (not write or writable) and p>=start and p+n<=start+tonumber(m.RegionSize)
+end
+local function u32(p)
+    if not accessible(p,4,false) then return nil end
+    return tonumber(mem.read_u32(p))
+end
+local function f32(p)
+    if not accessible(p,4,false) then return nil end
+    local x=tonumber(mem.read_f32(p))
+    if finite(x) then return x end
+end
+local function vec(p)
+    if not accessible(p,12,false) then return nil end
+    local x,y,z=tonumber(mem.read_f32(p)),tonumber(mem.read_f32(p+4)),tonumber(mem.read_f32(p+8))
+    if finite(x) and finite(y) and finite(z) then return {x,y,z} end
+end
+local function fmt(v)
+    if not v then return "unavailable" end
+    return string.format("(%.3f,%.3f,%.3f)",v[1],v[2],v[3])
+end
+local function dist(a,b)
+    if not a or not b then return math.huge end
+    return math.sqrt((a[1]-b[1])^2+(a[2]-b[2])^2+(a[3]-b[3])^2)
+end
+-- The uploaded GetPosition implementation at RVA 0x004DE380 reads entity+60/64/68.
+-- Both candidate and lethal routines access the entity via component+8 -> ref+0xC.
+-- No engine calls. Later samples use guarded copies only.
+local function identity(component)
+    if component==0 then return nil end
+    local ref=u32(component+8)
+    if not ref or ref==0 then return nil end
+    local entity=u32(ref+0xC)
+    if not entity or entity==0 then return nil end
+    local lo,hi=u32(entity+8),u32(entity+0xC)
+    if not lo or not hi or (lo==0 and hi==0) or (lo==0xFFFFFFFF and hi==0xFFFFFFFF) then return nil end
+    return hex(hi)..hex(lo),vec(entity+0x60),entity
+end
+
+local MAX_EVENTS, MAX_MARKERS, TTL = 1600,64,4
+local pending, dead = {},{}
+local n=0
+local capped=false
+local ready=false
+local controls={candidate=0,state=0}
+local function emit(kind,pawn,detail)
+    if n>=MAX_EVENTS then
+        if kind=="filter_set" or kind=="SUPPORT_ARM" then log(kind.." pawn="..hex(pawn).." "..detail) end
+        if not capped then log("detail limit reached; suppression markers continue"); capped=true end
+        return
+    end
+    n=n+1
+    log(string.format("event=%03d %s pawn=%s %s",n,kind,hex(pawn),detail))
+end
+local function trim(t,now)
+    local count, oldest, earliest = 0,nil,math.huge
+    for k,v in pairs(t) do
+        if now-v.time>TTL or now<v.time then t[k]=nil
+        else
+            count=count+1
+            if v.time<earliest then oldest,earliest=k,v.time end
+        end
+    end
+    if count>=MAX_MARKERS and oldest then t[oldest]=nil end
+end
+local function match(pawn)
+    local m=dead[pawn]
+    if not m then return nil end
+    local now=os.time()
+    if now<m.time or now-m.time>TTL then dead[pawn]=nil; return nil end
+    local id,pos,actor=identity(pawn)
+    if not id or id~=m.id then dead[pawn]=nil; return nil end
+    return m,pos
+end
+
+-- This cache is evidence only. Never use it to arm an experiment.
+local recent={}
+local function lookup(pawn,id,now)
+    local r=recent[pawn]
+    if r and id and id==r.id and now>=r.time and now-r.time<=TTL then return r end
+    recent[pawn]=nil
+end
+local function observe(pawn,vehicle)
+    if pawn==0 or vehicle==0 then return end
+    local id,pos,actor=identity(pawn)
+    if not id then return end
+    local now=os.time()
+    local r=lookup(pawn,id,now)
+    if r and r.vehicle==vehicle then r.time=now; return end
+    trim(recent,now)
+    recent[pawn]={id=id,vehicle=vehicle,time=now}
+    emit("early_exit",pawn,"id="..id.." vehicle="..hex(vehicle).." xyz="..fmt(pos))
+end
+local function publication(pawn,kind,original)
+    if not recent[pawn] then return end
+    local id,pos,actor=identity(pawn)
+    local r=lookup(pawn,id,os.time())
+    if not r or r[kind] then return end
+    r[kind]=true
+    emit(kind,pawn,"id="..id.." vehicle="..hex(r.vehicle).." original="..fmt(original).." current="..fmt(pos))
+end
+-- Copy entity headers and validated body samples on update. The component
+-- may be gone by then. Never follow a saved component chain on update.
+local tracks={}
+local schedule={0,15,32,50,75,100,150,200,250,300,350,400,450,500,550,600,650,700,750,800,850,900,950,1000,1500,2000,3000}
+local nowMs,snapshot,word,triple,motion19,read22
+local supported,why=pcall(function()
+    ffi.cdef[[
+    typedef struct { uint32_t pad[2],lo,hi; char gap[32]; float axes[12]; float x,y,z; } rr04_header;
+    void* __stdcall GetCurrentProcess(void);
+    int __stdcall ReadProcessMemory(void*,const void*,void*,size_t,size_t*);
+    int __stdcall QueryPerformanceCounter(int64_t*);
+    int __stdcall QueryPerformanceFrequency(int64_t*);
+    ]]
+    local buf=ffi.new("rr04_header[1]")
+    local got=ffi.new("size_t[1]")
+    local size=ffi.sizeof(buf)
+    assert(size==108)
+    local proc=ffi.C.GetCurrentProcess()
+    local read=ffi.C.ReadProcessMemory
+    local scalar=ffi.new("uint32_t[1]")
+    local xyz=ffi.new("float[3]")
+    local function copyout(p,dst,length)
+        if not p or not accessible(p,length,false) then return false end
+        got[0]=0
+        return read(proc,ffi.cast("const void*",p),dst,length,got)~=0 and tonumber(got[0])==length
+    end
+    read22=copyout
+    word=function(p)
+        if copyout(p,scalar,4) then return tonumber(scalar[0]) end
+    end
+    triple=function(p)
+        if not copyout(p,xyz,12) then return end
+        local x,y,z=tonumber(xyz[0]),tonumber(xyz[1]),tonumber(xyz[2])
+        if finite(x) and finite(y) and finite(z) then return {x,y,z} end
+    end
+
+    -- One checked read per motion instead of eight independent queries.
+    local floats=ffi.new("float[55]")
+    local function field(i)
+        local x,y,z=tonumber(floats[i]),tonumber(floats[i+1]),tonumber(floats[i+2])
+        if finite(x) and finite(y) and finite(z) then return {x,y,z} end
+    end
+    motion19=function(body)
+        if not copyout(body+0xe0,floats,220) then return end
+        return {axes={field(0),field(4),field(8)},origin=field(12),com=field(20),
+            inertia=field(45),v=field(48),w=field(52)}
+    end
+    local timer=ffi.new("int64_t[1]")
+    assert(ffi.C.QueryPerformanceFrequency(timer)~=0)
+    local rate=tonumber(timer[0])
+    assert(rate>0)
+    local tick=ffi.C.QueryPerformanceCounter
+    nowMs=function()
+        assert(tick(timer)~=0)
+        return tonumber(timer[0])*1000/rate
+    end
+    -- Candidate transform only. Copy before the shared buffer is reused.
+    local function basis(h)
+        if not h.axes then return end
+        local axes={}
+        for i=0,2 do
+            local row={}
+            for j=0,2 do
+                local x=tonumber(h.axes[4*i+j])
+                if not finite(x) or math.abs(x)>1.01 then return end
+                row[j+1]=x
+            end
+            axes[i+1]=row
+            for k=1,i+1 do
+                local v=axes[k]
+                local d=row[1]*v[1]+row[2]*v[2]+row[3]*v[3]
+                if math.abs(d-(k==i+1 and 1 or 0))>0.015 then return end
+            end
+        end
+        return axes
+    end
+    snapshot=function(p,id,orientation)
+        if not p or not accessible(p,size,false) then return end
+        got[0]=0
+        if read(proc,ffi.cast("const void*",p),buf,size,got)==0 or tonumber(got[0])~=size then return end
+        local h=buf[0]
+        if hex(h.hi)..hex(h.lo)~=id then return end
+        local x,y,z=tonumber(h.x),tonumber(h.y),tonumber(h.z)
+        if finite(x) and finite(y) and finite(z) then return {x,y,z},orientation and basis(h) end
+    end
+end)
+-- Sample only by copying through ReadProcessMemory, with no component
+-- traversal. Stop if a body has disappeared, moved away or changed group.
+local core={[0]=true,[7]=true,[8]=true}
+local auditTimes={50,100,200,350,500,750,1000,1500,2000,3000}
+-- Read-only constraint snapshots, matching B55EA0/B55EB0 enumeration.
+-- Type 11 links are contact candidates, not a force or penetration reading.
+local function torsoLinks(q,b)
+    local function ref(a)
+        local x=word(a)
+        if x and x>=65536 and x<4294963200 and x%4==0 then return x end
+    end
+    local n,m=word(b+0x9c),word(b+0xa4)
+    if not n or not m then return "unknown" end
+    n=n%65536
+    if n+m>32 then return "unknown" end
+    local master,slave=ref(b+0x98),ref(b+0xa0)
+    local hits={}
+    for j=0,n+m-1 do
+        local k
+        if j<n then k=master and ref(master+48*j)
+        else k=slave and ref(slave+4*(j-n)) end
+        if not k then return "unknown" end
+        local data=ref(k+12)
+        local vt=data and ref(data)
+        if not vt then return "unknown" end
+        if vt==addr(fcse.base)+0xefb750 then
+            local x,y=ref(k+20),ref(k+24)
+            local other=(x==b and y) or (y==b and x)
+            if not other then return "unknown" end
+            local label="other"
+            if other==q.chassis then label="chassis" end
+            for i=0,15 do if other==q.bodies[i] then label="bone"..i end end
+            hits[#hits+1]=label
+        end
+    end
+    return #hits==0 and "none" or table.concat(hits,",")
+end
+
+-- Diagnostic only. All dynamic reads below go through guarded copies.
+local function geoPtr(p)
+    local v=word(p)
+    if v and v>=65536 and v<4294963200 and v%4==0 then return v end
+end
+local function dot13(a,b) return a[1]*b[1]+a[2]*b[2]+a[3]*b[3] end
+local function transform13(b,m)
+    local o,axes
+    if m then o,axes=m.origin,m.axes
+    else o=triple(b+0x110);axes={triple(b+0xe0),triple(b+0xf0),triple(b+0x100)} end
+    if not o then return end
+    for j=1,3 do
+        if not axes[j] or math.abs(dot13(axes[j],axes[j])-1)>.01 then return end
+        for k=1,j-1 do if math.abs(dot13(axes[j],axes[k]))>.01 then return end end
+    end
+    return {o=o,a=axes}
+end
+local function local13(frame,p)
+    if dist(frame.o,p)>12 then return end
+    local v={p[1]-frame.o[1],p[2]-frame.o[2],p[3]-frame.o[3]}
+    return {dot13(frame.a[1],v),dot13(frame.a[2],v),dot13(frame.a[3],v)}
+end
+local function world13(frame,p)
+    local v={}
+    for j=1,3 do
+        v[j]=frame.o[j]
+        for k=1,3 do v[j]=v[j]+p[k]*frame.a[k][j] end
+    end
+    return v
+end
+-- BEGIN CATALOG18
+local catalog18={
+    {"18395c65,25ef3579",2,{{0,8,{0.82,1.442,0.244},{-0.013,-0.565,1.239}},{1,14,{0.916,2.211,0.451},{-0.013,-0.04,0.532}}}},
+    {"3416ff86",14,{{0,0,{0,-2.839,0.905},{0.558,2.474,0.181}},{1,0,{-0.841,-1.108,0.872},{0.216,0.549,0.218}}}},
+    {"8e4fe89e",16,{{1,12,{0.843,0.859,0.501},{0.001,2.75,0.149}},{2,6,{0.126,1.93,0.263},{0.8,-1.107,-0.117}}}},
+    {"939c6fc9",5,{{0,6,{0.77,0.866,0.256},{0.001,-0.66,1.488}},{1,8,{0.795,1.993,0.344},{0.001,-0.565,0.814}}}},
+    {"96432d64",9,{{0,0,{0.135,0.955,0.059},{0.862,1.337,0.289}},{1,0,{0.952,-1.439,0.099},{0.047,0.96,0.332}}}},
+    {"96432d64",5,{{0,0,{0.952,-1.439,0.099},{0.047,0.96,0.332}},{1,6,{0.855,0.655,0.304},{0.135,0.273,0.752}}}},
+    {"9c5ad0a",43,{{0,0,{-0.009,-1.844,-0.469},{0.486,0.802,0.121}},{1,0,{0.458,-1.185,0.73},{0.035,0.159,0.993}}}},
+    {"c46d0a58",2,{{0,17,{0.756,1.903,0.403},{-0.023,-0.111,0.632}},{1,6,{0.662,0.915,0.152},{-0.023,-0.465,1.211}}}},
+    {"cd67b2d8",4,{{0,6,{0.77,0.866,0.256},{0.001,-0.66,1.488}},{1,8,{0.82,1.961,0.369},{0.001,-0.578,0.814}}}},
+    {"dccb4871",8,{{2,8,{0.551,1.922,0.3},{0,1.645,0.212}},{3,14,{0.551,1.219,0.373},{0,0.942,0.637}}}},
+    {"e2c808d2",12,{{0,0,{0,-3.116,1.236},{1.182,2.554,0.048}},{1,0,{0,-2.656,0.905},{0.558,2.291,0.181}}}},
+}
+-- Initial shape identification. Profile selection additionally checks the body layout and pose.
+local function match18(count,children)
+    for _,row in ipairs(catalog18) do
+        if count==row[2] then
+            local ok=true
+            for _,m in ipairs(row[3]) do
+                local c=children[m[1]]
+                if not c or (m[2]==0 and not c.inner) or (m[2]~=0 and m[2]~=c.planes) or dist(m[3],c.half)>.004
+                    or dist(m[4],m[2]==0 and c.inner or c.center)>.004 then ok=false;break end
+            end
+            if ok then return row[1] end
+        end
+    end
+    return "unknown"
+end
+-- END CATALOG18
+local function identify13(pawn,b)
+    local shape=geoPtr(b+16)
+    if not shape then return "missing_shape" end
+    local base=addr(fcse.base)
+    local vt=geoPtr(shape)
+    local function list(p)
+        if not p then return end
+        local n=word(p+28)
+        if n and n>0 and n<=64 then return geoPtr(p+24),n end
+    end
+    local arr,count=list(geoPtr(shape+52))
+    if not arr then arr,count=list(shape) end
+    local prefix="vt="..hex(vt and vt-base).." count="..tostring(count)
+    if not arr then return prefix.." no_list" end
+    local hits,children={},{}
+    for j=0,count-1 do
+        local child=geoPtr(arr+16*j)
+        if not child then return prefix.." unreadable_child" end
+        local half,center=triple(child+32),triple(child+48)
+        local planes=word(child+84)
+        local nested=geoPtr(child+24)
+        local inner=nested and triple(nested+32)
+        children[j]={half=half,center=center,planes=planes,inner=inner}
+        local function near(x,y) return dist(x,y)<.004 end
+        if planes==6 and near(half,{.862,1.365,.289}) and near(center,{.135,.983,.059}) then hits.lower=true end
+        if planes==8 and near(half,{.912,.715,.512}) and near(center,{.135,.284,.910}) then hits.upper=true end
+        if near(half,{.135,-.916,.707}) and near(inner,{.862,.644,.717}) then hits.rear=true end
+        if planes==6 and near(half,{.855,.655,.304}) and near(center,{.135,.273,.752}) then hits.alt=true end
+        if near(half,{.135,.955,.059}) and near(inner,{.862,1.337,.289}) then hits.floor=true end
+        if j<10 then
+            emit("shape_child",pawn,"index="..j.." field32="..fmt(half).." field48="..fmt(center).." nested32="..fmt(inner).." child_filter="..hex(word(arr+16*j+4)).." planes="..tostring(planes))
+        end
+    end
+    local exact=match18(count,children)
+    local match=exact
+    if count==7 and hits.lower and hits.upper and hits.rear then match="30ad3fbf"
+    elseif (count==9 or count==5) and hits.alt and hits.floor then match="96432d64" end
+    return prefix.." candidate="..match,exact
+end
+-- BEGIN FIT14
+-- Outer bounds in chassis metres. Bevel the box inward by its convex radius.
+-- Rotate into the finite reclined backrest frame around its lower front edge.
+local bc20,bs20=math.sqrt(.99),.1
+local function back20(u)
+    local y,z=u[2]+.187,u[3]
+    return {u[1],bc20*y+bs20*z-.187,bc20*z-bs20*y}
+end
+local panels14={
+    {"floor",-.710,.940,-.380,1.140,-.230,-.165,.010},
+    {"left_seat",-.690,-.105,-.235,.395,-.165,-.085,.010},
+    {"right_seat",.250,.905,-.235,.395,-.165,-.085,.010},
+    {"left_back",-.705,-.068,-.287,-.187,-.085,.635,.016,true,tilt=true},
+    {"right_back",.213,.920,-.287,-.187,-.085,.635,.016,true,tilt=true},
+    {"dash",-.690,.905,.690,.790,-.165,.375,.010}
+}
+-- Segment-to-rounded-box clearance. Split the segment at the six face
+-- planes. On each interval the squared distance is a quadratic.
+local function gap14(a,b,r,p)
+    if p.tilt then a,b=back20(a),back20(b) end
+    local d,lo,hi,ts={},{},{},{0,1}
+    for k=1,3 do
+        d[k]=b[k]-a[k]
+        lo[k],hi[k]=p[2*k]+p[8],p[2*k+1]-p[8]
+        if math.abs(d[k])>1e-9 then
+            for _,face in ipairs({lo[k],hi[k]}) do
+                local t=(face-a[k])/d[k]
+                if t>0 and t<1 then ts[#ts+1]=t end
+            end
+        end
+    end
+    table.sort(ts)
+    local best=math.huge
+    for j=2,#ts do
+        local l,h=ts[j-1],ts[j]
+        local aa,ab=0,0
+        for k=1,3 do
+            local v=a[k]+d[k]*(l+h)*.5
+            local f=(v<lo[k] and lo[k]) or (v>hi[k] and hi[k])
+            if f then aa=aa+d[k]^2;ab=ab+d[k]*(a[k]-f) end
+        end
+        local t=aa>0 and math.min(h,math.max(l,-ab/aa)) or l
+        local dd=0
+        for k=1,3 do
+            local x=a[k]+t*d[k]
+            dd=dd+math.max(0,lo[k]-x,x-hi[k])^2
+        end
+        best=math.min(best,dd)
+    end
+    return math.sqrt(best)-r-p[8]
+end
+-- Chassis coordinates in metres. Bed, sides and front partition follow
+-- the stock boxes. The upper opening and mount are approximate.
+local bed18={
+    {"bed",-.727,.997,-2.396,-.482,-.230,-.092,.015},
+    {"bed_left",-.730,-.636,-2.399,-.479,-.233,.431,.015},
+    {"bed_right",.905,.999,-2.399,-.479,-.233,.431,.015},
+    {"partition",-.727,.997,-.482,-.32,-.092,1.424,.02},
+    {"rim_aft",-.48,.75,-1.56,-1.49,1.10,1.424,.02},
+    {"rim_left",-.48,-.40,-1.49,-.56,1.10,1.424,.02},
+    {"rim_right",.67,.75,-1.49,-.56,1.10,1.424,.02},
+    {"mount",-.20,.47,-.59,-.482,1.18,1.42,.02}
+}
+local centre18={"centre",-.11,.255,-.23,.40,-.165,-.115,.012}
+local cabin18={}
+for i,p in ipairs(panels14) do cabin18[i]=p end
+cabin18[7]=centre18
+local function gunner18(p,s,c)
+    return math.abs(p[1]-.135)<.24 and math.abs(p[2]+1.135)<.235
+        and p[3]>.685 and p[3]<.93 and s[3]-p[3]>.08 and c[3]-p[3]>.26
+        and c[3]-p[3]<.53 and dist(c,p)<.61 and dist(s,p)<.3
+end
+local function fit14(a,b,r,panels)
+    local closest,gap,hits="none",math.huge,0
+    for _,p in ipairs(panels or panels14) do
+        local x=gap14(a,b,r,p)
+        if x<gap then gap=x;closest=p[1] end
+        if x<0 then hits=hits+1 end
+    end
+    return string.format(" nearest=%s gap_mm=%.1f overlaps=%d",closest,gap*1000,hits)
+end
+-- END FIT14
+
+local function geometry13(pawn,q,ms)
+    local chassis=q.chassis
+    if not chassis or word(chassis+8)~=q.world then return end
+    local filter=word(chassis+44)
+    if not filter or math.floor(filter/131072)~=math.floor(q.shared/131072) then return end
+    if ms==0 then
+        local info,exact=identify13(pawn,chassis)
+        q.exact32=exact
+        q.signature=info
+        emit("shape_match",pawn,info)
+        q.isJeep=filter==q.shared-2 and info:find("candidate=30ad3fbf",1,true)~=nil
+    end
+
+    local cf=transform13(chassis)
+    if not cf then return emit("shape_stop",pawn,"invalid_frame") end
+    if ms==0 then
+        local fields={}
+        for i=0,15 do
+            local p=local13(cf,triple(q.bodies[i]+0x130))
+            if p then fields[#fields+1]=i.."="..fmt(p) end
+        end
+        log("PROFILE23 pawn="..hex(pawn).." chassis="..hex(chassis).." layer="..(filter%131072)..
+            " "..(q.signature or "unknown").." bones="..#fields.." "..table.concat(fields," "))
+        emit("PROFILE_POSE",pawn,"layer="..(filter%131072).." "..table.concat(fields," "))
+    end
+    local minHeight,minY,maxY=math.huge,math.huge,-math.huge
+    for _,idx in ipairs({0,7,8}) do
+        local b=q.bodies[idx]
+        local com=local13(cf,triple(b+0x130))
+        local msg=string.format("ms=%.2f bone=%d center=%s",ms,idx,fmt(com))
+        local sh=geoPtr(b+16)
+        local frame=transform13(b)
+        local rad=sh and triple(sh+16)
+        local a=sh and triple(sh+32)
+        local z=sh and triple(sh+48)
+        if frame and rad and math.abs(rad[1]-(idx==7 and .113 or .13))<.005 and dist(a,z)<.4 then
+            local wa,wz=world13(frame,a),world13(frame,z)
+            local mid={(wa[1]+wz[1])/2,(wa[2]+wz[2])/2,(wa[3]+wz[3])/2}
+            if dist(mid,triple(b+0x130))<.06 then
+                local left,right=local13(cf,wa),local13(cf,wz)
+                msg=msg..string.format(" radius=%.4f a=%s b=%s",rad[1],fmt(left),fmt(right))
+                if not q.isJeep and ms==0 and com and left and right then
+                    q.caps=q.caps or {}
+                    q.caps[idx]={a=a,z=z,r=rad[1],p=com,shape=sh}
+                end
+                if q.isJeep and left and right then
+                    if ms==0 and com then
+                        q.caps=q.caps or {}
+                        q.caps[idx]={a=a,z=z,r=rad[1],p=com,shape=sh}
+                    end
+                    if idx==0 and ms==0 and com then q.rear18=com[2]<-.65 end
+                    local rear=q.rear18 or (q.seat and q.seat.turret)
+                    msg=msg..fit14(left,right,rad[1],rear and bed18 or q.cabin19 or cabin18)
+                    minHeight=math.min(minHeight,left[3]-rad[1],right[3]-rad[1])
+                    minY=math.min(minY,left[2]-rad[1],right[2]-rad[1])
+                    maxY=math.max(maxY,left[2]+rad[1],right[2]+rad[1])
+                end
+            end
+        end
+        emit("capsule_local",pawn,msg)
+    end
+    if minHeight<math.huge then
+        emit("fit_envelope",pawn,string.format("ms=%.2f bottom=%.4f aft=%.4f fore=%.4f",ms,minHeight,minY,maxY))
+    end
+end
+local function inspect13(pawn,q,ms)
+    local ok=pcall(geometry13,pawn,q,ms)
+    if not ok then emit("shape_stop",pawn,"read_failed") end
+end
+
+local function auditBones(pawn,t,elapsed,actor,vehicle,axes)
+    local q=t.audit
+    local j=t.auditIndex or 1
+    if not q or not auditTimes[j] or elapsed<auditTimes[j] then return end
+    repeat j=j+1 until not auditTimes[j] or elapsed<auditTimes[j]
+    t.auditIndex=j
+    local out={}
+    local torso={}
+    local function speed(v) return math.sqrt(v[1]^2+v[2]^2+v[3]^2) end
+    for i=0,15 do
+        local b=q.bodies[i]
+        local f=word(b+44)
+        local v,w=triple(b+0x1a0),triple(b+0x1b0)
+        if not v or not w or word(b+8)~=q.world or f~=(not q.seat and core[i] and 8 or q.shared)
+            or dist(triple(b+0x110),actor)>4 then
+            t.audit=nil
+            return emit("bone_stop",pawn,"ms="..elapsed.." bone="..i.." filter="..hex(f))
+        end
+        if core[i] and axes and vehicle then
+            local com=triple(b+0x130)
+            if dist(com,actor)<4 then
+                local pos={}
+                for k=1,3 do
+                    local axis=axes[k]
+                    pos[k]=axis[1]*(com[1]-vehicle[1])+axis[2]*(com[2]-vehicle[2])+axis[3]*(com[3]-vehicle[3])
+                end
+                torso[#torso+1]=i.."="..fmt(pos).." spin="..fmt(w).." links11="..torsoLinks(q,b)
+            end
+        end
+        out[#out+1]=string.format("%d=%.2f/%.2f",i,speed(v),speed(w))
+    end
+    inspect13(pawn,q,elapsed)
+    if #torso==3 then emit("torso_local",pawn,string.format("ms=%.2f ",elapsed)..table.concat(torso," ")) end
+    emit("bone_speeds",pawn,string.format("ms=%.2f linear/angular ",elapsed)..table.concat(out," "))
+    if not auditTimes[j] then t.audit=nil end
+end
+
+local function sample(pawn,t,elapsed)
+    local a=snapshot(t.actor,t.id)
+    local b,axes
+    if t.boat then b,axes=snapshot(t.boat,t.vid,true) end
+    t.seq=t.seq+1
+    if not a or (t.boat and not b) then
+        emit("motion_stop",pawn,"id="..t.id.." ms="..elapsed.." unavailable="..(not a and "actor" or "vehicle"))
+        tracks[pawn]=nil
+        return
+    end
+    local step=a[3]-(t.lastZ or a[3])
+    t.lastZ=a[3]
+    local detail=string.format("id=%s ms=%.3f actor=%s seq=%d group=%s dz=%.4f",t.id,elapsed,fmt(a),t.seq,t.group,step)
+    if b then
+    local offset={a[1]-b[1],a[2]-b[2],a[3]-b[3]}
+    if axes then
+        local q={}
+        for i=1,3 do
+            local v=axes[i]
+            q[i]=v[1]*offset[1]+v[2]*offset[2]+v[3]*offset[3]
+        end
+        t.anchor=t.anchor or q
+        local residual={}
+        for j=1,3 do
+            residual[j]=offset[j]
+            for i=1,3 do residual[j]=residual[j]-t.anchor[i]*axes[i][j] end
+        end
+        detail=detail.." local_est="..fmt(q).." seat_delta="..fmt(residual).." axis_y="..fmt(axes[2])
+    else
+        detail=detail.." local_est=unavailable"
+    end
+    t.origin=t.origin or offset
+    detail=detail..string.format(" vehicle_xyz=%s offset=%s change=%.3f",fmt(b),fmt(offset),dist(offset,t.origin))
+    end
+    emit("motion",pawn,detail)
+    auditBones(pawn,t,elapsed,a,b,axes)
+    while schedule[t.index] and elapsed>=schedule[t.index] do t.index=t.index+1 end
+    if not schedule[t.index] then tracks[pawn]=nil end
+end
+local function beginMotion(m)
+    if not supported then return end
+    local count=0
+    for _ in pairs(tracks) do count=count+1 end
+    if count>=8 then return end
+    local t={id=m.id,vid=m.vid,actor=m.actor,boat=m.boat,start=nowMs(),index=1,seq=0,group=m.group or "vehicle"}
+    tracks[m.pawn]=t
+    sample(m.pawn,t,0)
+end
+local function updateMotion()
+    if not next(tracks) then return end
+    local now=nowMs()
+    for pawn,t in pairs(tracks) do
+        local elapsed=now-t.start
+        if elapsed>3500 then tracks[pawn]=nil
+        elseif (elapsed<=120 and t.seq<48) or elapsed>=schedule[t.index] then sample(pawn,t,elapsed) end
+    end
+end
+if supported then
+    fcse.on("update",function()
+        if not supported then return end
+        local success,reason=pcall(updateMotion)
+        if not success then supported=false;tracks={};log("motion disabled "..tostring(reason)) end
+    end)
+    log("motion sampler registered")
+else log("motion unavailable "..tostring(why)) end
+
+local probes = {}
+local function probe(name,rva,sig,required,handler)
+    probes[#probes+1]={name=name,rva=rva,sig=bytes(sig),required=required,handler=handler}
+end
+local seats15={}
+local ground22={}
+local water27={pool={},hulls={}}
+-- Retain only previously verified boats. Revalidate the actor, hull,
+-- shape, group and world when a standing casualty actually appears.
+function water27.remember(t,q)
+    if not q.seat.fishingHull30 then return end
+    local boats=water27.hulls
+    for i=#boats,1,-1 do
+        if boats[i].boat==t.boat or boats[i].chassis==q.chassis then table.remove(boats,i) end
+    end
+    if #boats>=8 then table.remove(boats,1) end
+    boats[#boats+1]={boat=t.boat,vid=t.vid,world=q.world,chassis=q.chassis,
+        shared=q.shared,filter=q.seat.filter,shape=word(q.chassis+16),time=nowMs()}
+end
+function water27.arm(r,pawn,t)
+    if not water27.ok then return end
+    local old=water27.pool[r]
+    if old and old.actor==t.actor and old.id==t.id and old.pawn==pawn and old.death==t.start then return end
+    local pool,oldest,n=water27.pool,nil,0
+    for k,h in pairs(pool) do
+        if h.pawn==pawn or k==r then pool[k]=nil
+        else
+            n=n+1
+            if not oldest or h.start<pool[oldest].start then oldest=k end
+        end
+    end
+    if n>=32 then pool[oldest]=nil end
+    pool[r]={pawn=pawn,actor=t.actor,id=t.id,start=nowMs(),steps=0,death=t.start,physics=t.physics}
+end
+local function select15(q)
+    local c=q.caps
+    if not (c and c[0] and c[7] and c[8]) then return end
+    local x,y,z=c[0].p[1],c[0].p[2],c[0].p[3]
+    if gunner18(c[0].p,c[7].p,c[8].p) then return {index=0,turret=true,caps=c} end
+    if y<-.12 or y>.30 or z<.01 or z>.18 then return end
+    for i=2,3 do
+        local p=panels14[i]
+        if x>p[2]+.06 and x<p[3]-.06 then return {index=i,caps=c} end
+    end
+end
+-- After the actual vehicle lookup in the final nonpositive-health branch.
+-- EAX is vehicle component (zero = no current vehicle), EDI pawn, ESI health component.
+probe("lethal_vehicle",0x69D303,"{{sig:0x69D303:16:X}}",true,function(c)
+    local pawn,vehicle,counters,sp=addr(c.edi),addr(c.eax),addr(c.esi),addr(c.esp)
+    local projected=f32(sp+0x30) -- call argument still on stack; local +0x2C is now +0x30
+    local now=os.time()
+    trim(pending,now); trim(dead,now)
+    pending[counters]=nil
+    dead[pawn]=nil
+    for r,h in pairs(seats15) do if h.pawn==pawn then seats15[r]=nil end end
+    tracks[pawn]=nil
+    if not projected or projected>0 or pawn==0 or counters==0 then return end
+    local id,pos,actor=identity(pawn)
+    if not id then return end
+    emit("lethal_vehicle",pawn,"id="..id.." vehicle="..hex(vehicle).." health="..string.format("%.3f",projected).." seat_xyz="..fmt(pos))
+    local prior=lookup(pawn,id,now)
+    if prior then
+        emit("recent_exit_lethal",pawn,"id="..id.." prior_vehicle="..hex(prior.vehicle).." current_vehicle="..hex(vehicle).." xyz="..fmt(pos))
+    end
+    if not pos then return end
+    if vehicle==0 then
+        pending[counters]={pawn=pawn,id=id,actor=actor,time=now,group=prior and "recent_exit" or "no_vehicle"}
+        return
+    end
+    local vid,vpos,boat=identity(vehicle)
+    if not vid or not vpos or dist(pos,vpos)>15 then
+        emit("guard_reject",pawn,"vehicle identity/position unavailable or implausible"); return
+    end
+    pending[counters]={pawn=pawn,id=id,vehicle=vehicle,vid=vid,actor=actor,boat=boat,seat=pos,time=now}
+end)
+-- At the final health setter preparation, confirm the same counters are committing <= 0.
+probe("health_commit",0x69D3B5,"{{sig:0x69D3B5:16:X}}",true,function(c)
+    local counters=addr(c.esi)
+    local m=pending[counters]
+    if not m then return end
+    pending[counters]=nil
+    local now=os.time()
+    if now<m.time or now-m.time>1 then return end
+    local projected=f32(addr(c.esp)+0x2C)
+    if not projected or projected>0 then return end
+    m.time=now
+    if m.group then
+        emit("control_commit",m.pawn,"id="..m.id.." group="..m.group)
+        beginMotion(m)
+        return
+    end
+    trim(dead,now); dead[m.pawn]=m
+    beginMotion(m)
+    emit("health_commit",m.pawn,"id="..m.id.." vehicle="..hex(m.vehicle).." health="..string.format("%.3f",projected))
+end)
+-- Observe whether exitvehicle_now was actually present, not merely queried.
+-- Branch following the check is taken if AL nonzero.
+probe("exit_now_result",0xE63F2,"{{sig:0xE63F2:16:X}}",false,function(c)
+    local pawn=addr(c.ebx)
+    local m=match(pawn)
+    if m and not m.exit_now then
+        m.exit_now=true
+        emit("exit_now_result",pawn,"active="..tostring(addr(c.eax)%256~=0))
+    end
+end)
+-- Observe candidate vector.
+-- No detour around original function, no changes to seat state or vehicle transforms.
+probe("candidate_exit_position",0xE4BF1,"{{sig:0xE4BF1:16:X}}",true,function(c)
+    local pawn,sp=addr(c.edi),addr(c.esp)
+    local m,pos=match(pawn)
+    if recent[pawn] then publication(pawn,"early_candidate",vec(sp+0x18)) end
+    if not m then
+        if controls.candidate<8 then
+            controls.candidate=controls.candidate+1
+            emit("untracked_candidate",pawn,"original="..fmt(vec(sp+0x18)))
+        end
+        return
+    end
+    if m.candidate then return end
+    m.candidate=true
+    local candidate=vec(sp+0x18)
+    local delta=dist(candidate,pos)
+    emit("candidate_exit_position",pawn,"id="..m.id.." original="..fmt(candidate).." seat="..fmt(pos).." delta="..string.format("%.3f",delta))
+end)
+probe("exit_state_vehicle",0xCE56A2,"{{sig:0xCE56A2:16:X}}",false,function(c)
+    local pawn,vehicle=addr(c.esi),addr(c.eax)
+    local m=match(pawn)
+    observe(pawn,vehicle)
+    if not m and vehicle~=0 and controls.state<8 and not recent[pawn] then
+        controls.state=controls.state+1
+        emit("untracked_exit_state",pawn,"vehicle="..hex(vehicle))
+    end
+    if m and not m.state_vehicle then
+        m.state_vehicle=true
+        emit("exit_state_vehicle",pawn,"vehicle="..hex(vehicle).." same_vehicle="..tostring(vehicle==m.vehicle))
+    end
+end)
+probe("exit_state_position",0xCE591E,"{{sig:0xCE591E:16:X}}",false,function(c)
+    local sp=addr(c.esp)
+    local pawn,state=u32(sp+0x1C),u32(sp+0x10)
+    if not pawn or not state or state==0 then return end
+    local m,pos=match(pawn)
+    if recent[pawn] then publication(pawn,"early_state_position",vec(state+0xA0)) end
+    if m and not m.state_position then
+        m.state_position=true
+        emit("exit_state_position",pawn,"original="..fmt(vec(state+0xA0)).." seat="..fmt(pos))
+    end
+end)
+
+-- Hooks use live engine arguments. The audit copies body fields read-only.
+local links={}
+local nativeCount=0
+local function native(kind,r,info)
+    if nativeCount>=640 then return end
+    local t=nowMs()
+    local l=links[r]
+    if l and (t<l.time or t-l.time>1000) then links[r]=nil;l=nil end
+    nativeCount=nativeCount+1
+    emit(kind,l and l.pawn or 0,"rag="..hex(r).." id="..(l and l.id or "unmatched").." "..info)
+end
+local function ptr(p)
+    local x=word(p)
+    if x and x>=65536 and x<4294963200 and x%4==0 then return x end
+end
+local function root(r)
+    local inst=ptr(r+0x48)
+    if not inst then return end
+    local map,arr=ptr(inst+0x20),ptr(inst+8)
+    local idx=map and word(map)
+    local count=word(inst+12)
+    if arr and count and count<=128 and idx and idx<count then return ptr(arr+4*idx) end
+end
+local function bodyInfo(b)
+    if not b then return "body=unavailable" end
+    local filter=word(b+0x2c)
+    return "body="..hex(b).." filter="..(filter and hex(filter) or "unknown").." xyz="..fmt(triple(b+0x110)).." vel="..fmt(triple(b+0x1a0))
+end
+function water27.owner(comp,r)
+    if not comp or comp<65536 then return nil,nil,"component" end
+    local wrap=ptr(comp+0x164)
+    if not wrap or ptr(wrap+0x2c)~=r then return nil,nil,"wrapper" end
+    local ref=ptr(comp+8)
+    local ent=ref and ptr(ref+12)
+    if not ent then return nil,nil,"entity" end
+    local lo,hi=word(ent+8),word(ent+12)
+    if not lo or not hi or (lo==0 and hi==0) or (lo==4294967295 and hi==4294967295) then
+        return nil,nil,"id"
+    end
+    return ent,hex(hi)..hex(lo)
+end
+local function link(r,c)
+    local stamp=nowMs()
+    for k,v in pairs(links) do if stamp-v.time>1000 or stamp<v.time then links[k]=nil end end
+    links[r]=nil
+    ground22[r]=nil
+    -- A mode-0 refresh can occur long after death. Never forget a
+    -- validated swimmer solely because the short lethal track expired.
+    local old=water27.pool[r]
+    local comp=addr(c.esi)
+    local ent,id,why=water27.owner(comp,r)
+    if not ent then
+        if old and not old.pendingOwner then
+            old.pendingOwner=stamp
+            old.pendingComp=comp
+            log("OWNER29 pending pawn="..hex(old.pawn).." reason="..why)
+        end
+        return
+    end
+    if old then
+        if old.actor~=ent or old.id~=id then
+            log("OWNER29 stop pawn="..hex(old.pawn).." reason=actor_changed")
+            water27.pool[r]=nil
+            if seats15[r] and seats15[r].q.standing then seats15[r]=nil end
+        else
+            old.pendingOwner,old.pendingComp=nil,nil
+            old.physics=comp
+            old.nextCheck=nil
+            old.refreshes=(old.refreshes or 0)+1
+            if old.refreshes<=6 then
+                log("FLOAT28 refresh pawn="..hex(old.pawn).." physics="..hex(comp).." steps="..old.steps)
+            end
+        end
+    end
+    for pawn,t in pairs(tracks) do
+        if t.actor==ent and t.id==id and nowMs()-t.start<500 then
+            links[r]={pawn=pawn,id=id,time=stamp,physics=comp}
+            if not t.ownerLogged then
+                t.ownerLogged=true
+                log("OWNER29 linked pawn="..hex(pawn).." physics="..hex(comp).." actor="..hex(ent).." rag="..hex(r))
+            end
+            t.physics=comp
+            if t.group=="recent_exit" and word(addr(c.esp)+4) and word(addr(c.esp)+4)%256==0 then
+                water27.arm(r,pawn,t)
+            end
+            if t.group=="no_vehicle" and word(addr(c.esp)+4) and word(addr(c.esp)+4)%256==0 then
+                local stamp=nowMs()
+                for key,g in pairs(ground22) do
+                    if stamp-g.start>9000 or g.pawn==pawn then ground22[key]=nil end
+                end
+                water27.arm(r,pawn,t)
+                ground22[r]={start=stamp,pawn=pawn,id=id,actor=ent,quiet=0,steps=0}
+                log("GROUND22 armed pawn="..hex(pawn))
+            end
+            return
+        end
+    end
+end
+local function watch(tag,rva,signature,handler)
+    probe(tag,rva,signature,false,function(c)
+        if not supported or (nativeCount>=640 and tag~="state_switch" and tag~="chassis" and tag~="filter_set" and tag~="post_input" and tag~="bone_input") then return end
+        if not next(tracks) and not (tag=="state_switch" and water27.pool[addr(c.ecx)]) then return end
+        handler(c)
+    end)
+end
+watch("state_switch",0x4b7a70,"{{sig:0x4b7a70:16:x}}",function(c)
+    local r,sp=addr(c.ecx),addr(c.esp)
+    link(r,c)
+    local mode=word(sp+4)
+    native("state_switch",r,"mode="..tostring(mode and mode%256).." caller="..hex((word(sp) or fcse.base)-addr(fcse.base)).." "..bodyInfo(root(r)))
+end)
+watch("root_input",0x4b79cd,"{{sig:0x4b79cd:16:x}}",function(c)
+    local r=addr(c.esi)
+    native("root_input",r,"vector="..fmt(triple(addr(c.esp)+32)).." "..bodyInfo(root(r)))
+end)
+-- Logical indices from the stock 16-body rig. The native loop resolves
+-- each logical index through the map, even if array order differs.
+
+-- Radii and endpoint lengths from the installed human ragdoll packfile.
+local dims17={
+ [1]={.089,.334},[2]={.070,.401},[3]={.06,.179},
+ [4]={.090,.333},[5]={.070,.396},[6]={.06,.179},
+ [9]={.100,.040},[10]={.057,.188},[11]={.047,.230},[12]={.050,.087},
+ [13]={.057,.188},[14]={.047,.230},[15]={.050,.091}
+}
+local function extend17(q,bodies)
+    local caps=q.caps
+    local count=3
+    for i,d in pairs(dims17) do
+        local body=bodies[i]
+        local sh=ptr(body+16)
+        if sh then
+            local rad,a,z=triple(sh+16),triple(sh+32),triple(sh+48)
+            local bf=transform13(body)
+            if bf and rad and math.abs(rad[1]-d[1])<.005 and math.abs(dist(a,z)-d[2])<.016 then
+                local mid={}
+                for k=1,3 do mid[k]=(a[k]+z[k])*.5 end
+                if dist(world13(bf,mid),triple(body+0x130))<.055 then
+                    caps[i]={a=a,z=z,r=rad[1],shape=sh}
+                    count=count+1
+                end
+            end
+        end
+    end
+    return count
+end
+-- Approximate inner faces only. Provide knee space below the dash and
+-- a deeper footwell than the cabin floor. No shapes are added to Havok.
+local foot17={"footwell",-.71,.94,.05,1.14,-.49,-.405,.012}
+local toe17={"toe",-.71,.94,.96,1.04,-.405,.02,.012}
+local left17={"left",-.805,-.735,-.31,.81,-.39,-.048,.015}
+local right17={"right",.945,1.015,-.31,.81,-.39,-.048,.015}
+
+local cabin22={
+    {"rear_post",-.805,-.735,-.34,-.215,-.06,.64,.018},
+    {"front_post",-.805,-.735,.665,.81,-.06,.52,.018},
+    {"seat_base",-.69,-.105,-.18,.315,-.405,-.045,.025,true},
+    {"seat_base",.25,.905,-.18,.315,-.405,-.045,.025,true},
+    {"tunnel",-.01,.205,.08,1.04,-.41,-.112,.024,true},
+    {"under_dash",-.70,.93,.715,.996,.003,.18,.018,true},
+    {"tail",-.71,.98,-2.39,-2.30,-.10,.28,.018,true}
+}
+for i=1,2 do
+    local p=cabin22[i]
+    cabin22[i+7]={p[1],.945,1.015,p[4],p[5],p[6],p[7],p[8]}
+end
+-- BEGIN UNIVERSAL26
+-- Construct contact patches around the observed occupant, in the
+-- moving chassis basis. They are estimates, not a reconstructed hull.
+local function auto26(q)
+    local caps=q.caps
+    if not caps or not caps[0] or not caps[7] or not caps[8] then return end
+    if extend17(q,q.bodies)~=16 then return end
+    local frame=transform13(q.chassis)
+    if not frame or frame.a[3][3]<.52 then return end
+    local p=caps[0].p
+    local bottom=p[3]-caps[0].r
+    local low=bottom
+    local fx,fy=0,0
+    for i=0,15 do
+        local b=q.bodies[i]
+        local pos=local13(frame,triple(b+0x130))
+        if dist(pos,p)>1.45 then return end
+        if i==3 or i==6 then
+            fx=fx+.5*(pos[1]-p[1])
+            fy=fy+.5*(pos[2]-p[2])
+            local bf=transform13(b)
+            if not bf then return end
+            for _,tip in ipairs({caps[i].a,caps[i].z}) do
+                local u=local13(frame,world13(bf,tip))
+                if not u then return end
+                low=math.min(low,u[3]-caps[i].r)
+            end
+        end
+    end
+    local reach=math.sqrt(fx*fx+fy*fy)
+    local standing=bottom-low>.47 and reach<.48
+    if reach<.12 then fx,fy=0,1 else fx,fy=fx/reach,fy/reach end
+    local floor=math.min(low-.018,bottom-.21)
+    return {index=0,auto=true,caps=caps,p=p,x=fx,y=fy,deck=standing,
+        floor=floor,height=bottom-.012,span=standing and 1.12 or .80,
+        kind=standing and "deck" or "seat"}
+end
+-- END UNIVERSAL26
+-- BEGIN FLEET32
+-- Dimensions are in chassis space. Archive shapes constrain the envelope;
+-- a verified 16-body pose supplies the actual seat centre and height.
+local fleet32={}
+fleet32.catalog={
+    ["18395c65,25ef3579"]={name="four_door",cx=-.013,w=.85,rear=-1.72,front=.89,roof=1.483,split=-.49,zmin=.23,zmax=.89},
+    ["c46d0a58"]={name="two_door",cx=-.023,w=.70,rear=-1.16,front=.56,roof=1.363,zmin=.30,zmax=.88},
+    ["939c6fc9"]={name="high_cab",cx=0,w=.756,rear=-1.52,front=.31,roof=1.744,split=-.68,zmin=.50,zmax=1.26},
+    ["cd67b2d8"]={name="high_cab_wide",cx=0,w=.785,rear=-1.52,front=.31,roof=1.744,split=-.68,zmin=.50,zmax=1.26},
+    ["3416ff86"]={name="truck",cx=0,w=.99,rear=-.43,front=.78,roof=2.621,zmin=1.02,zmax=2.02},
+    ["e2c808d2"]={name="cargo_truck",cx=0,w=1.01,rear=-.43,front=.78,roof=2.621,zmin=1.02,zmax=2.02},
+    ["96432d64"]={name="open_cab",cx=.135,w=.843,rear=-.43,front=.96,zmin=-.12,zmax=.66},
+    ["dccb4871"]={name="narrow_frame",cx=0,w=.68,rear=-1.56,front=.83,zmin=.08,zmax=1.25},
+    ["9c5ad0a"]={name="large_deck",marine=true}
+}
+function fleet32.build(id,s,marine,feet,head)
+    local d=fleet32.catalog[id]
+    if not d or (marine==true)~=(d.marine==true) then return nil,"shape_or_family" end
+    local x,y,z=s.p[1],s.p[2],s.p[3]
+    local panels={}
+    local function panel(name,x0,x1,y0,y1,z0,z1)
+        if x1<=x0 or y1<=y0 or z1<=z0 then return end
+        panels[#panels+1]={name,(x0+x1)*.5,(y0+y1)*.5,(z0+z1)*.5,(x1-x0)*.5,(y1-y0)*.5,(z1-z0)*.5}
+    end
+    local function bounds(zone,c,w,y0,y1,f,top)
+        return {id=id,name=d.name,zone=zone,count={},panels=panels,c=c,w=w,y0=y0,y1=y1,f=f,top=top}
+    end
+    local function bed(c,w,y0,y1,f,rail)
+        if math.abs(x-c)>w or y<y0 or y>y1 or z<f-.02 or z>f+1.38 or math.abs(s.floor-f)>.48 then
+            return nil,"outside_bed"
+        end
+        panel("floor",c-w,c+w,y0,y1,f-.18,f)
+        panel("left",c-w-.07,c-w+.03,y0,y1,f-.04,rail)
+        panel("right",c+w-.03,c+w+.07,y0,y1,f-.04,rail)
+        panel("bulkhead",c-w,c+w,y1,y1+.085,f,rail+.19)
+        return bounds("bed",c,w,y0,y1,f,f+2.15)
+    end
+    if d.marine then
+        -- Only the near-rectangular midship section. The ends taper.
+        if y< -4.80 or y>2.32 then return nil,"taper" end
+        local bridge=math.abs(x)<.50 and y> -2.64 and y< -1.04
+        local f=bridge and -.348 or -.662
+        local b,why=bed(0,1.76,-5.26,2.62,f,.015)
+        if not b then return nil,why end
+        b.zone=bridge and "bridge" or "midships"
+        if not bridge then panel("platform",-.50,.48,-2.65,-1.04,-.68,-.35) end
+        return b
+    end
+    if id=="e2c808d2" and y< -.55 then return bed(0,1.19,-5.68,-.59,1.284,1.994) end
+    if id=="96432d64" and y< -.46 then return bed(.135,.803,-2.39,-.48,-.042,.478) end
+    if s.deck or not feet or not head or z<d.zmin or z>d.zmax or math.abs(x-d.cx)>d.w-.06
+        or y<d.rear or y>d.front-.20 or feet[2]-y<.15 or feet[2]-y>1.3
+        or math.abs(feet[1]-x)>.58 or head[3]<z+.27 or head[3]>z+1.15 then
+        return nil,"pose"
+    end
+    local rear=d.split and y<d.split
+    local narrow=id=="dccb4871"
+    if narrow and math.abs(x)>.39 then return nil,"off_axis" end
+    local c,w=d.cx,d.w
+    local f=s.floor
+    local h=s.height
+    local lo=math.min(d.rear,y-.36)
+    local front=rear and y+.65 or math.max(y+.53,math.min(d.front,y+.73))
+    local toe=math.max(front+.13,feet[2]+.22)
+    local left,right=c-w,c+w
+    local seatW=math.min(.32,w*.416)
+    local back=y-.245
+    if f>=h-.035 or f<z-1.02 then return nil,"floor" end
+    panel("floor",left,right,lo,toe,f-.20,f)
+    panel("cushion",x-seatW,x+seatW,y-.235,y+.358,h-.127,h)
+    panel("back",x-seatW,x+seatW,back-.105,back,h-.075,h+.655)
+    if not narrow then
+        local sill=z+(d.roof and .195 or .018)
+        panel("left",left-.075,left+.015,lo,front,f-.04,sill)
+        panel("right",right-.015,right+.075,lo,front,f-.04,sill)
+        if math.abs(x-c)>.225 then
+            panel("tunnel",c-.078,c+.078,y-.12,front,f-.03,math.min(h+.02,f+.17))
+        end
+    end
+    if rear then
+        panel("partition",left,right,front,front+.115,h-.06,z+.57)
+    else
+        -- Leave the toe box open below the fascia.
+        panel("dash",left,right,front,front+.186,z+.024,z+(narrow and .265 or .416))
+        panel("toe",left,right,toe,toe+.16,f-.08,z+.105)
+        if not narrow then
+            panel("firewall",left,right,front+.182,toe+.13,z+.08,z+.345)
+        end
+    end
+    if d.roof and head[3]+.095<d.roof+.085 then
+        local roof=math.max(d.roof-.048,head[3]+.115)
+        panel("roof",left+.04,right-.04,lo,front-.05,roof,roof+.078)
+    end
+    return bounds(rear and "rear" or "front",c,w,lo,toe,f,z+1.42)
+end
+function fleet32.attach(q,s,marine,pawn)
+    local id=q.exact32
+    if not fleet32.catalog[id] then return end
+    local frame=transform13(q.chassis)
+    if not frame then return end
+    local function point(i) return local13(frame,triple(q.bodies[i]+0x130)) end
+    local a,b=point(3),point(6)
+    if not a or not b then return end
+    local feet={(a[1]+b[1])*.5,(a[2]+b[2])*.5,(a[3]+b[3])*.5}
+    local profile,why=fleet32.build(id,s,marine,feet,point(9))
+    if not profile then
+        log("FIT32 fallback pawn="..hex(pawn).." archive="..id.." reason="..why)
+        return
+    end
+    profile.shape=ptr(q.chassis+16)
+    if not profile.shape then return end
+    s.fleet=profile
+    log(string.format("FIT32 active pawn=%s archive=%s profile=%s zone=%s parts=%d floor=%.3f hip=%s feet=%s",
+        hex(pawn),id,profile.name,profile.zone,#profile.panels,profile.f,fmt(s.p),fmt(feet)))
+end
+-- END FLEET32
+
+
+local function layout(r,world)
+    local inst=ptr(r+0x48)
+    if not inst or word(inst+12)~=16 then return end
+    local arr,map,skel=ptr(inst+8),ptr(inst+32),ptr(inst+44)
+    if not arr or not map or not skel or word(skel+16)~=16 then return end
+    local bodies,seen={},{}
+    for i=0,15 do
+        local idx=word(map+i*4)
+        local b=idx and idx<16 and ptr(arr+idx*4)
+        if not b or seen[b] or ptr(b+8)~=world or (core[i] and not accessible(b+44,4,true)) then return end
+        seen[b]=true
+        bodies[i]=b
+    end
+    return bodies
+end
+
+-- B0D500 checks the constraint endpoints after the group/layer test.
+-- Report links, not contact counts. No constraint methods are called.
+local function jointPairs(bodies)
+    local index,found={},{}
+    for i=0,15 do index[bodies[i]]=i end
+    for i=0,15 do
+        local b=bodies[i]
+        local n,m=word(b+0x9c),word(b+0xa4)
+        if not n or not m then return "unknown" end
+        n=n%65536
+        if n+m>32 then return "unknown" end
+        local master,slave=ptr(b+0x98),ptr(b+0xa0)
+        for j=0,n+m-1 do
+            local q
+            if j<n then q=master and ptr(master+j*48)
+            else q=slave and ptr(slave+4*(j-n)) end
+            if q then
+                local x,y=index[ptr(q+20)],index[ptr(q+24)]
+                local data=ptr(q+12)
+                if data and word(data)~=addr(fcse.base)+0xefb750 and x and y and x~=y then found[math.min(x,y).."-"..math.max(x,y)]=true end
+            end
+        end
+    end
+    local list={}
+    for k in pairs(found) do list[#list+1]=k end
+    table.sort(list)
+    return table.concat(list,",")
+end
+local plainFilter=ffi.new("uint32_t[1]")
+plainFilter[0]=8
+watch("filter_set",0x4b3160,"{{sig:0x4b3160:16:x}}",function(c)
+    local r,sp=addr(c.ecx),addr(c.esp)
+    local x=word(sp+4)
+    local l=links[r]
+    local t=l and tracks[l.pawn]
+    local g=t and t.chassisGroup
+    local same=g and x and math.floor(x/131072)==g
+    local rb=root(r)
+    native("filter_set",r,"same_chassis_group="..(g and tostring(same) or "unknown").." requested="..(x and hex(x) or "unknown").." "..bodyInfo(rb))
+    if not t then return end
+    t.batch=nil
+    local a=t.arm
+    if not a then return end
+    t.arm=nil
+    local now=nowMs()
+    if not ready or a.rag~=r or t.id~=l.id or now<a.time or now-a.time>30 or now-t.start>500
+        or x~=a.group*131072+8 or word(sp)~=addr(fcse.base)+0x4b36c0
+        or word(r+0xe4)~=a.group or word(r+0xd8)~=x or not rb or (word(rb+44)~=8 and not (t.seat15 and a.pass==2 and word(rb+44)==x))
+        or sp%4~=0 or not accessible(sp+4,4,true)
+        or dist(snapshot(t.actor,t.id),snapshot(t.boat,t.vid))>15 then
+        return log("FILTER_SKIPPED pawn="..hex(l.pawn).." guard")
+    end
+    local bodies=layout(r,a.world)
+    if not bodies then return log("FILTER_SKIPPED pawn="..hex(l.pawn).." layout") end
+    if a.pass==1 then
+        local initial={world=a.world,bodies=bodies,chassis=a.chassis,shared=x}
+        inspect13(l.pawn,initial,0)
+        t.seat15=initial.isJeep and select15(initial) or nil
+        if t.seat15 then
+            local count=extend17(initial,bodies)
+            if t.seat15.turret and count~=16 then
+                emit("PROFILE_SKIP",l.pawn,"turret needs all 16 capsules")
+                t.seat15=nil
+            end
+            emit("CAPSULES",l.pawn,"verified="..count.."/16 head="..tostring(initial.caps[9]~=nil))
+        end
+        if not t.seat15 and not initial.isJeep then
+            t.seat15=auto26(initial)
+            if t.seat15 then
+                if a.marine then
+                    local seat=t.seat15
+                    seat.marine=true
+                    local x,y,z=seat.p[1],seat.p[2],seat.p[3]
+                    -- Require the archive child signature and a plausible
+                    -- station. Otherwise retain only measured pose support.
+                    if initial.signature and initial.signature:find("candidate=8e4fe89e",1,true) then
+                        -- Both side-mounted gunner poses were at x=-.46 m.
+                        -- Record the verified hull independently of station fit.
+                        seat.fishingHull30=true
+                        local gun=math.abs(x)<.58 and y>.36 and y<1.32 and z>.59 and z<1.62
+                        local helm=x>.23 and x<.94 and y> -1.32 and y< -.21 and z>.10 and z<1.04
+                        if gun or helm then
+                            seat.fishing=true
+                            seat.deck=gun
+                            seat.kind=gun and "bow_gunner" or "helm"
+                            -- Child 5 and the ramp (11) share a seam at y=.87.
+                            seat.floor=-.192+.077*math.max(0,y-.87)
+                            seat.x,seat.y=0,1
+                            seat.span=1.0
+                        end
+                    end
+                    log("BOAT27 pawn="..hex(l.pawn).." station="..seat.kind.." origin="..fmt(seat.p).." water="..tostring(water27.level(triple(a.chassis+0x110)) or "dry"))
+                end
+                if not t.seat15.fishingHull30 then fleet32.attach(initial,t.seat15,a.marine,l.pawn) end
+                t.seat15.filter=a.filter
+                t.seat15.chassis=a.chassis
+                log(string.format("AUTO26 pawn=%s layer=%d kind=%s origin=%s floor=%.3f %s",
+                    hex(l.pawn),a.filter%131072,t.seat15.kind,fmt(t.seat15.p),t.seat15.floor,initial.signature or "unknown"))
+            else
+                log("AUTO26_SKIP pawn="..hex(l.pawn).." reason=pose_or_capsules")
+            end
+        end
+        if not (t.seat15 and t.seat15.auto) and not a.native then t.seat15=nil end
+        t.rear18=initial.rear18
+        t.fitChassis=initial.isJeep and a.chassis or nil
+        log("SELF_PAIRS pawn="..hex(l.pawn).." matrix8_8="..a.selfBit.." joints="..jointPairs(bodies))
+    end
+    local generic=t.seat15 and t.seat15.auto and t.seat15.chassis==a.chassis and t.seat15.filter==a.filter
+    if t.seat15 and t.seat15.auto and not generic then return end
+    if not a.native and not generic then return end
+    if not generic and a.filter%131072~=6 then a.drive=nil end
+    t.batch={rag=r,sp=sp,world=a.world,shared=x,bodies=bodies,index=0,stamp=nowMs(),pass=a.pass,drive=a.drive,chassis=a.chassis,rear18=t.rear18,isJeep=t.fitChassis==a.chassis}
+    if t.seat15 and (t.batch.isJeep or generic) then
+        t.batch.seat=t.seat15
+        t.audit,t.checkFilter,t.batch=t.batch,a.pass,nil
+    end
+end)
+
+-- At 4B3194 the engine has written EBX to [EAX+2C] and is about
+-- to refresh the body's filter in the world. No saved address is written.
+probe("bone_filter",0x4b3194,"{{sig:0x4b3194:20:x}}",true,function(c)
+    if not ready or not supported or not next(tracks) then return end
+    local r=addr(c.edi)
+    local l=links[r]
+    local t=l and tracks[l.pawn]
+    local q=t and t.batch
+    if not q then return end
+    local i,b,sp=addr(c.esi),addr(c.eax),addr(c.esp)
+    local age=nowMs()-q.stamp
+    if r~=q.rag or l.id~=t.id or sp+12~=q.sp or i~=q.index or i>15 or b~=q.bodies[i]
+        or addr(c.ecx)~=q.world or addr(c.ebx)~=q.shared or age<0 or age>30 then
+        t.batch=nil
+        return log("FILTER_ABORT pawn="..hex(l.pawn).." index="..i)
+    end
+    q.index=i+1
+    if core[i] then
+        if word(sp+12)~=addr(fcse.base)+0x4b36c0 or word(sp+16)~=q.shared
+            or word(b+8)~=q.world or word(b+44)~=q.shared or not accessible(b+44,4,true) then
+            t.batch=nil
+            return log("FILTER_ABORT pawn="..hex(l.pawn).." body_guard")
+        end
+        ffi.copy(ffi.cast("void*",b+44),plainFilter,4)
+        if word(b+44)~=8 then ready=false;t.batch=nil;return log("DISABLED filter readback failed") end
+    end
+    if i==15 then
+        t.batch=nil
+        t.checkFilter=q.pass
+        t.audit=q
+    end
+end)
+
+watch("before_world",0x4b7b23,"{{sig:0x4b7b23:16:x}}",function(c)
+    local r=addr(c.esi)
+    native("before_world",r,bodyInfo(root(r)))
+end)
+-- 000A8B90 passes the same stack-local vector through the 494310
+-- tail call for every body, then reuses it for the final root impulse.
+-- Keep 545E69 (local hit), all other callers and detached bodies intact.
+function water27.secondary(c,r,sp,v,flag)
+    if not ready or not water27.loop or word(sp+4)~=0 or not flag or flag%256~=1 then return end
+    local l=links[r]
+    local t=l and tracks[l.pawn]
+    if not t or t.id~=l.id or (t.group~="no_vehicle" and t.group~="recent_exit") then return end
+    local age=nowMs()-t.start
+    local function skip(why) log("KICK28 skip pawn="..hex(l.pawn).." reason="..why) end
+    if age<0 or age>500 or t.handled28 then return skip("age_or_repeat") end
+    if addr(c.esi)~=0 or addr(c.ebx)~=16 then return skip("loop_bounds") end
+    if v~=sp+0x40 then return skip("stack_vector") end
+    if not accessible(v,12,true) then return skip("read_only") end
+    -- EDI at A8B90 owns +164. The lethal callback's pawn is not
+    -- necessarily this object. Both must still resolve to the same actor.
+    local comp=addr(c.edi)
+    local ent,id,why=water27.owner(comp,r)
+    if not ent then return skip("owner_"..why) end
+    if ent~=t.actor or id~=l.id then return skip("actor_id") end
+    local ref=ptr(l.pawn+8)
+    if not ref or ptr(ref+12)~=ent then return skip("death_actor") end
+    log("OWNER29 kick pawn="..hex(l.pawn).." physics="..hex(comp).." actor="..hex(ent).." rag="..hex(r))
+    local a=triple(v)
+    if not a or math.abs(a[3]-31.5)>.07 or math.sqrt(a[1]^2+a[2]^2)>45.1 then return skip("vector") end
+    local rb=root(r)
+    local shared=rb and word(rb+44)
+    local world=rb and ptr(rb+8)
+    local actor=snapshot(t.actor,t.id)
+    local origin=rb and triple(rb+0x130)
+    if not shared or not world or dist(actor,origin)>1.65 then return skip("root") end
+    local found
+    for _,u in ipairs(water27.hulls) do
+        local b=u.chassis
+        local since=nowMs()-u.time
+        if since>=0 and since<180000 and u.world==world and u.shared==shared and u.shape
+            and dist(snapshot(u.boat,u.vid),origin)<4 and word(b+8)==world and word(b+44)==u.filter
+            and word(b+16)==u.shape then
+            if found then return skip("ambiguous") end
+            found=u
+        end
+    end
+    if not found then return skip("no_matching_fishing_boat") end
+    local bodies=layout(r,world)
+    if not bodies or bodies[0]~=rb then return skip("layout") end
+    for i=0,15 do
+        if word(bodies[i]+44)~=shared then return skip("group") end
+    end
+    local q={rag=r,standing=true,world=world,chassis=found.chassis,bodies=bodies,shared=shared}
+    inspect13(l.pawn,q,0)
+    if not q.signature or not q.signature:find("candidate=8e4fe89e",1,true) then return skip("shape") end
+    local seat=auto26(q)
+    if not seat then return skip("capsules") end
+    local p=seat.p
+    if math.abs(p[1])>.85 or p[2]< -2.94 or p[2]>1.80 or p[3]<.12 or p[3]>1.60 then return skip("outside") end
+    local n=0
+    for _ in pairs(seats15) do n=n+1 end
+    if n>=8 or seats15[r] then return skip("busy") end
+    seat.x,seat.y,seat.floor=0,1,-.192+.077*math.max(0,p[2]-.87)
+    seat.kind,seat.fishing,seat.deck,seat.marine="standing",true,true,true
+    seat.filter,seat.chassis=found.filter,found.chassis
+    q.seat=seat
+    ffi.copy(ffi.cast("void*",v),ffi.new("float[3]",{0,0,0}),12)
+    if dist(triple(v),{0,0,0})~=0 then return skip("readback") end
+    t.handled28=true
+    water27.arm(r,l.pawn,t)
+    seats15[r]={q=q,pawn=l.pawn,actor=t.actor,id=t.id,boat=found.boat,vid=found.vid,last=nowMs(),frames=0}
+    log("KICK28 suppressed pawn="..hex(l.pawn).." original="..fmt(a).." station=standing local="..fmt(p))
+end
+watch("bone_input",0x4b3c50,"{{sig:0x4b3c50:16:x}}",function(c)
+    local r,sp=addr(c.ecx),addr(c.esp)
+    local v=ptr(sp+8)
+    local flag=word(sp+12)
+    if word(sp)==addr(fcse.base)+0xa8ba3 then water27.secondary(c,r,sp,v,flag) end
+    native("bone_input",r,"caller="..hex((word(sp) or fcse.base)-addr(fcse.base)).." bone="..tostring(word(sp+4)).." scaled="..tostring(flag and flag%256).." vector="..fmt(v and triple(v)))
+end)
+-- Keep the v0.11 filter experiment constant. Only transfer translation
+-- at the pelvis, without imposing rotation on independent limbs.
+local rest={0,0,0}
+local function prepareCarry(t,outer,actor)
+    local q=t.audit
+    if not q or q.pass~=1 or not q.drive then return nil,"no_verified_chassis" end
+    local d=q.drive
+    local p=triple(q.bodies[0]+0x130)
+    if nowMs()-d.time>80 or dist(p,actor)>1.6 or dist(d.com,d.pos)>3 or dist(p,d.com)>3
+        or dist(d.v,rest)>22 or dist(d.w,rest)>3 then return nil,"motion_bounds" end
+    local x,y,z=p[1]-d.com[1],p[2]-d.com[2],p[3]-d.com[3]
+    local u,v,w=d.w[1],d.w[2],d.w[3]
+    local target={d.v[1]+v*z-w*y,d.v[2]+w*x-u*z,d.v[3]+u*y-v*x}
+    local speed=dist(target,rest)
+    if speed<0.25 or speed>22 or math.abs(target[3])>5 then return nil,"speed_bounds" end
+    local mass={}
+    for i=0,15 do
+        local b=q.bodies[i]
+        local vt=ptr(b+0xd0)
+        if not vt or word(vt+0x48)~=addr(fcse.base)+0xb58c20 then return nil,"motion_class_"..i end
+        local im=triple(b+0x194)
+        if not im or im[3]<0.025 or im[3]>4 or word(b+8)~=q.world or
+            dist(triple(b+0x1a0),rest)>0.01 then return nil,"mass_or_motion_"..i end
+        mass[i]=1/im[3]
+    end
+    return {q=q,outer=outer,time=nowMs(),index=0,target=target,mass=mass,maxerr=0}
+end
+local function abortCarry(t,pawn,reason)
+    local h=t.carry
+    t.carry=nil
+    log("CARRY_ABORT pawn="..hex(pawn).." verified="..h.index.." reason="..reason)
+end
+-- At 4B3D04 the scaled native impulse is in an aligned four-float
+-- stack local. Only its zero xyz lanes are replaced. Keep W intact.
+probe("seat_velocity",0x4b3d04,"{{sig:0x4b3d04:16:x}}",true,function(c)
+    if not ready or not supported or not next(tracks) then return end
+    local r,b,fp,sp=addr(c.ebx),addr(c.esi),addr(c.ebp),addr(c.esp)
+    local l=links[r]
+    local t=l and tracks[l.pawn]
+    local h=t and t.carry
+    if not h then return end
+    local i=h.index
+    local age=nowMs()-h.time
+    if t.id~=l.id or t.passes~=1 or h.q.rag~=r or age<0 or age>40 or h.pending
+        or fp~=h.outer-20 or sp~=fp-fp%16-32 or word(fp+4)~=addr(fcse.base)+0xce03b3
+        or word(fp+8)~=i or word(fp+12)~=h.outer+28 or word(fp+16)~=1
+        or b~=h.q.bodies[i] or addr(c.edi)~=b+0xd0 then
+        return abortCarry(t,l.pawn,"frame")
+    end
+    local dest=sp+16
+    local mass=triple(sp+12)
+    local m=h.mass[i]
+    if not mass or math.abs(mass[1]-m)>0.001*m or word(b+8)~=h.q.world
+        or word(b+44)~=(not h.q.seat and core[i] and 8 or h.q.shared) or dist(triple(b+0x1a0),rest)>0.01
+        or dist(triple(dest),rest)~=0 or word(dest+12)~=0 or not accessible(dest,12,true) then
+        return abortCarry(t,l.pawn,"body_or_impulse")
+    end
+    local v=h.target
+    local impulse={m*v[1],m*v[2],m*v[3]}
+    ffi.copy(ffi.cast("void*",dest),ffi.new("float[3]",impulse),12)
+    h.pending=b
+    if dist(triple(dest),impulse)>0.001 then return abortCarry(t,l.pawn,"readback") end
+end)
+local function confirmCarry(c)
+    local l=links[addr(c.ecx)]
+    local t=l and tracks[l.pawn]
+    local h=t and t.carry
+    if not h and t and t.retained then
+        local a=t.retained
+        local ep=addr(c.esp)
+        local b=ptr(ep+4)
+        if not b or a.q.bodies[a.index]~=b or word(ep)~=addr(fcse.base)+0x4b3d1a then
+            t.retained=nil
+            return log("CARRY_RECHECK pawn="..hex(l.pawn).." incomplete")
+        end
+        local err=dist(triple(b+0x1a0),t.transferred)
+        if err<=0.05 then a.ok=a.ok+1 end
+        a.index=a.index+1
+        if a.index==16 then
+            log("CARRY_RECHECK pawn="..hex(l.pawn).." retained="..a.ok.."/16")
+            t.retained=nil
+        end
+    end
+    if not h then return end
+    local sp=addr(c.esp)
+    local b=ptr(sp+4)
+    if not b or h.pending~=b or word(sp)~=addr(fcse.base)+0x4b3d1a then
+        return abortCarry(t,l.pawn,"post_frame")
+    end
+    local err=dist(triple(b+0x1a0),h.target)
+    if err>0.05 then return abortCarry(t,l.pawn,"velocity_error_"..tostring(err)) end
+    h.maxerr=math.max(h.maxerr,err)
+    h.pending=nil
+    h.index=h.index+1
+    if h.index==16 then
+        t.carry=nil
+        t.transferred=h.target
+        log("CARRY_OK pawn="..hex(l.pawn).." verified=16 target="..fmt(h.target).." max_error="..string.format("%.5f",h.maxerr))
+    end
+end
+
+watch("post_input",0x4b3420,"{{sig:0x4b3420:16:x}}",function(c)
+    confirmCarry(c)
+    native("post_input",addr(c.ecx),bodyInfo(ptr(addr(c.esp)+4)))
+end)
+watch("vehicle_kick_a",0xe394d,"{{sig:0xe394d:16:x}}",function(c)
+    native("vehicle_kick_a",0,"unattributed")
+end)
+watch("vehicle_kick_b",0xe3bc8,"{{sig:0xe3bc8:16:x}}",function(c)
+    native("vehicle_kick_b",0,"unattributed")
+end)
+
+-- Capture the current list entry immediately after its group getter.
+-- Keep only scalar observations until the synchronous setter runs.
+local chassisTypes={[0xe66ee0]=true,[0xe67000]=true,[0xe67108]=true,[0xe67208]=true,[0xe67390]=true}
+watch("chassis",0xce0261,"{{sig:0xce0261:16:x}}",function(c)
+    local base,sp,g=addr(fcse.base),addr(c.esp),addr(c.eax)
+    local comp=ptr(sp+0x58)
+    local wrap=comp and ptr(comp+0x164)
+    local rag=wrap and ptr(wrap+0x2c)
+    local l=rag and links[rag]
+    local t=l and tracks[l.pawn]
+    if not t then return end
+    t.arm=nil
+    if t.group~="vehicle" or t.id~=l.id or l.time<t.start or nowMs()-t.start>500 then return end
+    local arr=ptr(sp+0x28)
+    local obj=arr and ptr(arr)
+    local vt=obj and ptr(obj)
+    -- 4932C0 -> 492E30 -> 48EDC0 stores the boat physics object at
+    -- +30. +2C is a different object. Require the actual group accessors.
+    local marine=vt==base+0xe65830
+    local rigid=vt==base+0xe659b0 or marine
+    local engine=obj and ptr(obj+(rigid and 0x30 or 0x2c))
+    local typ=engine and ptr(engine)
+    local setter=typ and ptr(typ+(rigid and 0x8c or 0x54))
+    local function report(msg)
+        log("chassis pawn="..hex(l.pawn).." pass="..((t.passes or 0)+1).." count="..tostring(word(sp+0x2c)).." group="..tostring(g).." wrapper_vt="..hex(vt and vt-base).." native_vt="..hex(typ and typ-base).." setter="..hex(setter and setter-base).." "..msg)
+    end
+    if marine and (typ~=base+0xe67208 or word(vt+0x74)~=base+0x48f160
+        or word(vt+0x78)~=base+0x48f170) then return report("boat_layout_mismatch") end
+    if not setter then return report("unknown_wrapper obj="..hex(obj).." engine="..hex(engine)) end
+    local b,group,configured
+    if rigid and setter==base+0x4a08e0 and word(typ+0x88)==base+0x2e0930 then
+        b=ptr(engine+0x68)
+        group=word(engine+0x70)
+        configured=word(engine+0x7c)
+    elseif vt==base+0xe65b58 then
+        group=word(engine+0x80)
+        configured=3
+        if setter==base+0x4ae1a0 then b=ptr(engine+0x10c)
+        elseif setter==base+0x4b1630 then
+            local vehicle=ptr(engine+0xb0)
+            b=vehicle and ptr(vehicle+8)
+        end
+    else return report("unknown_wrapper") end
+    if not b then return report("unknown_body") end
+    local rb=root(rag)
+    local pos=snapshot(t.boat,t.vid)
+    local f=word(b+0x2c)
+    local layer=f and f%131072
+    local data=bodyInfo(b).." angular="..fmt(triple(b+0x1b0)).." layer="..tostring(layer).." configured="..tostring(configured)
+    if not rb or g<1 or g>32767 or group~=g or not f or math.floor(f/131072)~=g
+        or dist(pos,triple(b+0x110))>6 then return report("unverified body_group="..tostring(group).." root="..hex(rb).." vehicle="..fmt(pos).." "..data) end
+    local world=ptr(b+8)
+    local matrix=world and ptr(world+0x70)
+    local row,row8
+    if matrix and word(matrix)==base+0xe67944 and layer>=1 and layer<=12 then
+        row=word(matrix+0x34+4*layer)
+        row8=word(matrix+0x54)
+    end
+    local pair="unknown"
+    if row and row8 then
+        pair=tostring(math.floor(row/256)%2).."/"..tostring(math.floor(row8/2^layer)%2)
+    end
+    local sameWorld=world~=nil and ptr(rb+8)==world
+    t.chassisGroup=g
+    local ref=ptr(comp+8)
+    local inst=ptr(rag+0x48)
+    local count=word(sp+0x2c)
+    local pass=(t.passes or 0)+1
+    local native=rigid and not marine and pair=="1/1" and chassisTypes[typ-base]
+    local eligible=ready and sameWorld and configured==layer and layer>=1 and layer<=12 and layer~=8
+        and count and count>=1 and count<=64 and pass<=2 and ref and ptr(ref+12)==t.actor
+        and inst and word(inst+12)==16 and (word(rb+44)==8 or (t.seat15 and pass==2 and word(rb+44)==g*131072+8)) and dist(snapshot(t.actor,t.id),pos)<=15
+    if not eligible and pass==1 and sameWorld and not t.sample23 and dist(snapshot(t.actor,t.id),pos)<10 then
+        t.sample23=true
+        local bones=layout(rag,world)
+        if bones then
+            local ok=pcall(geometry13,l.pawn,{world=world,chassis=b,bodies=bones,shared=g*131072+8},0)
+            if not ok then log("PROFILE23_SKIP pawn="..hex(l.pawn)) end
+        end
+    end
+    if eligible then t.arm={time=nowMs(),group=g,pass=pass,rag=rag,world=world,chassis=b,
+        filter=f,marine=marine,native=native,selfBit=row8 and math.floor(row8/256)%2 or -1} end
+    if eligible and pass==1 then
+        t.arm.drive={time=nowMs(),pos=triple(b+0x110),com=triple(b+0x130),v=triple(b+0x1a0),w=triple(b+0x1b0)}
+    end
+    report(data.." com="..fmt(triple(b+0x130)).." pair_with_8="..pair.." same_world="..tostring(sameWorld).." root_before="..fmt(triple(rb+0x1a0)).." eligible="..tostring(eligible==true))
+end)
+
+-- One callback after bone count is returned and before the loop starts.
+-- The vector is a local in the caller's current frame. Its address is
+-- passed to each bone. Leave the native bone loop and hit queue intact.
+local zeros=ffi.new("float[3]",{0,0,0})
+probe("vehicle_impulse",0xCE0390,"{{sig:0xCE0390:42:x}}",true,function(c)
+    if not ready or not supported or not next(tracks) then return end
+    local comp,sp=addr(c.ebx),addr(c.esp)
+    if comp<65536 or sp<65536 or sp%4~=0 then return end
+    local wrap=ptr(comp+0x164)
+    local rag=wrap and ptr(wrap+0x2c)
+    local l=rag and links[rag]
+    if not l then return end
+    local t=tracks[l.pawn]
+    if not t or t.group~="vehicle" or t.id~=l.id or not t.boat then return end
+    local time=nowMs()
+    if time<t.start or time-t.start>500 or l.time<t.start or l.time>time then return end
+    t.batch=nil
+    if t.carry then abortCarry(t,l.pawn,"next_pass") end
+    local function reject(reason)
+        emit("suppression_skipped",l.pawn,"id="..t.id.." reason="..reason)
+    end
+    if addr(c.eax)~=16 then return reject("body_count") end
+    local ref=ptr(comp+8)
+    if not ref or ptr(ref+12)~=t.actor then return reject("entity") end
+    local actor=snapshot(t.actor,t.id)
+    local boat=snapshot(t.boat,t.vid)
+    if not actor or not boat or dist(actor,boat)>15 then return reject("identity_or_distance") end
+    if not t.chassisGroup then log("CHASSIS_MISS pawn="..hex(l.pawn).." pass="..((t.passes or 0)+1).." vehicle="..fmt(boat).." actor="..fmt(actor)) end
+    -- Confirm the resulting body filters before the native impulse loop.
+    if t.chassisGroup then
+        local inst=ptr(rag+0x48)
+        local arr=inst and word(inst+12)==16 and ptr(inst+8)
+        local plain,shared,seen=0,0,{}
+        for i=0,15 do
+            local b=arr and ptr(arr+i*4)
+            if b and not seen[b] then
+                seen[b]=true
+                local f=word(b+0x2c)
+                if f==8 then plain=plain+1 end
+                if f==t.chassisGroup*131072+8 then shared=shared+1 end
+            end
+        end
+        log("FILTER_RESULT pawn="..hex(l.pawn).." pass="..((t.passes or 0)+1).." override="..tostring(t.checkFilter~=nil and not (t.audit and t.audit.seat)).." plain="..plain.." shared="..shared.." other_or_missing="..(16-plain-shared))
+        local q=t.audit
+        local exact=q and ((q.seat and shared==16) or (not q.seat and plain==3 and shared==13)) and t.checkFilter==q.pass
+        if exact then
+            for i=0,15 do
+                if word(q.bodies[i]+44)~=(not q.seat and core[i] and 8 or q.shared) then exact=false end
+            end
+        end
+        if q or t.checkFilter then log("SELECTIVE pawn="..hex(l.pawn).." exact="..tostring(exact==true)..(q and q.seat and " core=none" or " core=0,7,8")) end
+        if not exact then t.audit=nil end
+        t.checkFilter=nil
+    end
+    local dest=sp+0x1c
+    if not accessible(dest,12,true) then return reject("stack") end
+    local v=triple(dest)
+    if not v or math.abs(dist(v,{0,0,0})-30)>0.02 then return reject("magnitude") end
+    ffi.copy(ffi.cast("void*",dest),zeros,12)
+    local after=triple(dest)
+    if not after or after[1]~=0 or after[2]~=0 or after[3]~=0 then
+        ready=false
+        log("DISABLED: vector readback failed")
+        return
+    end
+    t.passes=(t.passes or 0)+1
+    seats15[rag]=nil
+    water27.arm(rag,l.pawn,t)
+    if t.audit and t.audit.seat and t.audit.pass==t.passes then
+        local n,old,key=0,math.huge,nil
+        for r,h in pairs(seats15) do
+            n=n+1
+            if h.last<old then old,key=h.last,r end
+        end
+        if n>=8 then seats15[key]=nil end
+        water27.remember(t,t.audit)
+        seats15[rag]={q=t.audit,pawn=l.pawn,actor=t.actor,id=t.id,boat=t.boat,vid=t.vid,last=nowMs(),frames=0}
+        emit("SUPPORT_ARM",l.pawn,"pass="..t.passes.." panel="..(t.seat15.kind or (t.seat15.turret and "turret" or panels14[t.seat15.index][1])))
+    end
+    if t.passes==1 then
+        local h,why=prepareCarry(t,sp,actor)
+        t.carry=h
+        if h then log("CARRY_START pawn="..hex(l.pawn).." target="..fmt(h.target))
+        else log("CARRY_SKIP pawn="..hex(l.pawn).." reason="..tostring(why)) end
+    elseif t.passes==2 and t.transferred and t.audit then
+        t.retained={q=t.audit,index=0,ok=0}
+    end
+    log("SUPPRESSED pawn="..hex(l.pawn).." id="..l.id.." pass="..t.passes.." original="..fmt(v).." after="..fmt(after))
+end)
+
+-- A finite face of a rounded panel. Include the capsule radius at an
+-- edge instead of dropping contact when its center just crosses a seam.
+local function face16(p,u,r,axis,sign)
+    local bevel=p[8]
+    local depth=sign*(u[axis]-p[axis*2+(sign==1 and 1 or 0)])
+    if depth<(p.tilt and -.145 or p[9] and -.095 or -.04) then return 99 end
+    local rr=(r+bevel)^2
+    for k=1,3 do
+        if k~=axis then
+            rr=rr-math.max(0,p[2*k]+bevel-u[k],u[k]-p[2*k+1]+bevel)^2
+        end
+    end
+    if rr<=0 then return 99 end
+    return depth+bevel-math.sqrt(rr)
+end
+-- BEGIN RING22
+-- Closest point on a horizontal round rail. The forward arc sits under the gunner's forearms in the observed jeep pose.
+local function ring22(tip,r,best)
+    local x,y=tip[1]-.135,tip[2]+1.075
+    local rho=math.sqrt(x*x+y*y)
+    if rho<.10 or rho>.74 or tip[3]<.85 or tip[3]>1.61 then return best end
+    local radial=rho-.374
+    local dz=tip[3]-1.192
+    local d=math.sqrt(radial*radial+dz*dz)
+    local gap=d-r-.061
+    if gap>.05 or (best and gap>=best.gap) then return best end
+    if d<.0005 then return {gap=gap,n={0,0,1}} end
+    return {gap=gap,n={x*radial/(rho*d),y*radial/(rho*d),dz/d}}
+end
+-- END RING22
+local function cross16(a,b)
+    return {a[2]*b[3]-a[3]*b[2],a[3]*b[1]-a[1]*b[3],a[1]*b[2]-a[2]*b[1]}
+end
+local function sub16(a,b) return {a[1]-b[1],a[2]-b[2],a[3]-b[3]} end
+local function project16(ax,v)
+    return {dot13(ax[1],v),dot13(ax[2],v),dot13(ax[3],v)}
+end
+-- Only slow relative motion. No stored pose target or restoring spring.
+local function resist16(x,rate,limit,dt)
+    local loss=math.min(1-math.exp(-rate*dt),limit*dt/math.max(.00001,math.abs(x)))
+    return x*(1-loss)
+end
+local function normal16(gap,v,dt)
+    if gap>.025 and gap+v*dt>0 then return 0 end
+    local target=gap<0 and math.min(.85,-16*gap) or -gap/dt
+    return math.min(2.4,math.max(0,target-v))
+end
+-- BEGIN PAIR19
+-- Work in chassis coordinates. A snapshot contains numbers, never writable
+-- addresses. Both callbacks solve their own side of the contact.
+local function clamp19(x) return math.max(0,math.min(1,x)) end
+local function shape19(a,b,r,velocity,inv)
+    local d=sub16(b,a)
+    local lo,hi={},{}
+    for k=1,3 do
+        lo[k]=math.min(a[k],b[k])-r
+        hi[k]=math.max(a[k],b[k])+r
+    end
+    return {a=a,d=d,len=dot13(d,d),r=r,v=velocity,inv=inv,lo=lo,hi=hi}
+end
+local function closest19(p,q)
+    local w=sub16(p.a,q.a)
+    local a,b,c=p.len,dot13(p.d,q.d),q.len
+    local d,e=dot13(p.d,w),dot13(q.d,w)
+    local det=a*c-b*b
+    local s=det>1e-12 and clamp19((b*e-c*d)/det) or 0
+    local t=c>1e-10 and clamp19((b*s+e)/c) or 0
+    s=a>1e-10 and clamp19((b*t-d)/a) or 0
+    for k=1,3 do w[k]=w[k]+s*p.d[k]-t*q.d[k] end
+    local len=math.sqrt(dot13(w,w))
+    return w,len,len-p.r-q.r,s,t
+end
+local function surface24(p,f)
+    if not p.spin or not f then return p.v end
+    local x,y,z=p.spin[1],p.spin[2],p.spin[3]
+    local a,b,c=p.d[1],p.d[2],p.d[3]
+    local m=f-.5
+    local u,v,w=m*(y*c-z*b),m*(z*a-x*c),m*(x*b-y*a)
+    local limit=math.max(1,math.sqrt(u*u+v*v+w*w)/2.5)
+    return {p.v[1]+u/limit,p.v[2]+v/limit,p.v[3]+w/limit}
+end
+local function closing23(p,q,dt)
+    local n,len,gap,s,t=closest19(p,q)
+    if gap<.025 then return n,len,gap,false,s,t end
+    -- The current separating axis provides a conservative earliest time.
+    -- Reject glancing near misses by recomputing the two closest points.
+    local v=sub16(p.v,q.v)
+    local closing=-dot13(n,v)/len
+    if closing*dt<=gap then return end
+    local at=gap/closing
+    local offset={a={},d=p.d,len=p.len,r=p.r}
+    for k=1,3 do offset.a[k]=p.a[k]+at*v[k] end
+    local _,_,residual=closest19(offset,q)
+    if residual>math.min(.012,(dt-at)*closing) then return end
+    return n,len,gap,true
+end
+local function trunk25(p)
+    return p.index==9 or p.index==8 or p.index==7 or p.index==0
+end
+local function solve19(p,others,tag,dt,stats)
+    local budget=math.min(.38,19*dt)
+    local dx,dy,dz=0,0,0
+    local planes={}
+    local deepest
+    for _,other in ipairs(others) do
+        for _,q in pairs(other.parts) do
+            local near=true
+            for k=1,3 do
+                local sweep=(p.v[k]-q.v[k])*dt
+                if p.hi[k]+math.max(.025,sweep)<q.lo[k] or q.hi[k]+math.max(.025,-sweep)<p.lo[k] then near=false;break end
+            end
+            if near then
+                local n,len,gap,early,s,t=closing23(p,q,dt)
+                if n then
+                    if len<.0005 then n={tag<other.tag and -1 or 1,0,0}
+                    else for k=1,3 do n[k]=n[k]/len end end
+                    local deep=gap<-.045 and p.index and q.index
+                    local trunk=trunk25(p) and trunk25(q)
+                    local head=trunk and (p.index==9 or q.index==9)
+                    local turn=trunk and math.max(p.turn or 0,q.turn or 0) or 0
+                    if trunk and gap<0 then
+                        if head then stats.head=math.max(stats.head or 0,-gap)
+                        else stats.torso=math.max(stats.torso or 0,-gap) end
+                    end
+                    local spawn=p.core and q.core and gap<-.055 and (p.fresh or q.fresh)
+                    local cap=math.min(.38,19*dt)
+                    if spawn then
+                        cap=math.min(.56,31*dt)
+                        budget=cap
+                        stats.spawn=(stats.spawn or 0)+1
+                        if len<.035 then
+                            local dir=tag<other.tag and -1 or 1
+                            n={.8*dir,0,.6*dir}
+                        end
+                    end
+                    if deep and p.side and q.side and p.side== -q.side and math.abs(n[1])<.6 then
+                        -- Bias nearly vertical/fore-aft wedging toward the
+                        -- open lateral separation axis for a shared seat.
+                        n[1]=n[1]+p.side*.48
+                        local norm=math.sqrt(dot13(n,n))
+                        for k=1,3 do n[k]=n[k]/norm end
+                    end
+                    if deep then
+                        cap=math.max(cap,math.min(.49,27*dt))
+                        budget=math.max(cap,budget)
+                        if -gap>stats.depth then stats.bones=p.index.."/"..q.index end
+                    end
+                    if head and len<.068 and p.hipX and q.hipX and math.abs(p.hipX-q.hipX)>.22 then
+                        local sign=p.hipX<q.hipX and -1 or 1
+                        n[1]=n[1]+sign*(1.22-.65*len/.068)
+                        local mag=math.sqrt(dot13(n,n))
+                        if mag<.08 then n={sign,0,0}
+                        else for k=1,3 do n[k]=n[k]/mag end end
+                    end
+                    local vn=dot13(n,sub16(surface24(p,s),surface24(q,t)))
+                    -- Contact-centre spin is bounded above. Stop it from
+                    -- cancelling separation for a deeply embedded limb.
+                    if deep then
+                        vn=math.min(vn,dot13(n,sub16(p.v,q.v))+.1)
+                    end
+                    local closing=vn< -1.5 and gap>=-.025
+                    if closing then
+                        cap=math.max(cap,math.min(1.35,-vn*.42))
+                        budget=math.max(budget,cap)
+                        if early then stats.early=(stats.early or 0)+1 end
+                    end
+                    local target=gap<0 and math.min(.78,math.max(0,-gap-.003)*12) or -gap/dt
+                    if deep then target=math.min(.95,(-gap-.003)*14) end
+                    if spawn then target=math.min(1.05,(-gap-.003)*15) end
+                    local priority=trunk and not spawn and (head or turn>.10)
+                    if priority then
+                        local strength=(head and 39 or 29)+turn*10
+                        cap=math.max(cap,math.min(.82,strength*dt))
+                        budget=math.max(budget,cap)
+                        if gap<0 then target=math.min(1.18,math.max(0,-gap-.002)*(head and 18 or 15)) end
+                    end
+                    local dv=math.min(closing and 2.7 or (priority and 92 or (spawn and 64 or 46))*dt,cap*(p.inv+q.inv)/math.max(p.inv,q.inv),target-vn)*p.inv/(p.inv+q.inv)
+                    if head and dv>0 and p.index==9 and dv>(stats.neckDv or 0) then
+                        stats.neckDv=dv
+                        stats.neck=n
+                    end
+                    if deep and dv>0 and (not deepest or gap<deepest.gap) then deepest={gap=gap,n=n,dv=dv} end
+                    if dv>0 then planes[#planes+1]={n=n,dv=dv,lambda=0} end
+                    if gap<0 then
+                        stats.hits=stats.hits+1
+                        stats.depth=math.max(stats.depth,-gap)
+                    end
+
+                end
+            end
+        end
+    end
+    -- Project residual closing speed. Parallel contacts share one correction.
+    -- Reverse the sweep to reduce bias where several limbs meet.
+    for pass=1,2 do
+        for i=1,#planes do
+            local row=planes[pass==1 and i or #planes+1-i]
+            local n=row.n
+            local dv=math.max(-row.lambda,row.dv-(dx*n[1]+dy*n[2]+dz*n[3]))
+            row.lambda=row.lambda+dv
+            dx,dy,dz=dx+n[1]*dv,dy+n[2]*dv,dz+n[3]*dv
+        end
+    end
+    if deepest then
+        local n=deepest.n
+        local extra=math.max(0,.72*deepest.dv-(dx*n[1]+dy*n[2]+dz*n[3]))
+        dx,dy,dz=dx+n[1]*extra,dy+n[2]*extra,dz+n[3]*extra
+    end
+    local len=math.sqrt(dx*dx+dy*dy+dz*dz)
+    if len<.00001 then return end
+    local scale=math.min(1,budget/len)
+    stats.peak=math.max(stats.peak,len*scale)
+    return {dx*scale,dy*scale,dz*scale}
+end
+local function same19(h,j,now)
+    return h~=j and h.pawn~=j.pawn and h.id~=j.id and h.boat==j.boat and h.vid==j.vid
+        and h.q.world==j.q.world and h.q.chassis==j.q.chassis and h.q.shared==j.q.shared
+        and j.cache and now>=j.cache.time and now-j.cache.time<=45
+end
+-- END PAIR19
+
+-- The native manager passes display dt to every ragdoll before deciding
+-- whether to integrate. Mirror its signed accumulator at 49D82B-49D8C8.
+local function step19(c,sp,dt)
+    local mgr=addr(c.edi)
+    if mgr<65536 or word(sp+0x44)~=addr(fcse.base)+0x49d804 then return dt,"fallback" end
+    local state=triple(mgr+0x194)
+    local limit=word(mgr+0x19c)
+    local global=ptr(addr(fcse.base)+0x16063b4)
+    local flags=global and word(global+4)
+    if not state or not flags or not limit or limit<1 or limit>32 then return dt,"fallback" end
+    local fixed=state[2]*(math.floor(flags/65536)%256==0 and 1 or 2)
+    if fixed<.002 or fixed>.05 or math.abs(state[1])>.1 then return dt,"fallback" end
+    local rem=state[1]+dt
+    local n=math.min(limit,math.max(0,1+math.floor(rem/fixed)))
+    local alpha=rem/fixed+1-n
+    return math.min(.06,n*fixed),n==0 and "idle" or "fixed",alpha>=0 and alpha<=1 and alpha or nil,n
+end
+-- DA/DC each hold two seven-bit inactivity histories and two selector
+-- bits. Preserve the selectors, motion type, integrate byte and island.
+local function active19(body)
+    local island=ptr(body+0xb8)
+    local flags=island and word(island+0x24)
+    if not flags then return -1 end
+    return math.floor(flags/262144)%4
+end
+local function refresh19(body)
+    local packed=word(body+0xda)
+    if not packed then return 0 end
+    local low,high=packed%65536,math.floor(packed/65536)
+    local saved=math.floor(low/16384)*16384+math.floor(high/16384)*1073741824
+    if packed==saved or not accessible(body+0xda,4,true) then return 0 end
+    local clear=ffi.new("uint32_t[1]")
+    clear[0]=saved
+    ffi.copy(ffi.cast("void*",body+0xda),clear,4)
+    return 1
+end
+
+
+-- Animation export after 494430. 5452AB loads a temporary world-space
+-- translation added to the remapped bone array. Only the 5216E0 caller.
+-- 4B518D and 4B51EB append float3 translations and unit quaternions
+-- to two caller-owned arrays. Their storage dies after this export.
+-- 4B3859 updates the origin even between fixed integrations. Convert
+-- the previous translation into the current basis (inverse quaternion).
+local function origin23(a,b,r)
+    local xyz=triple(r+0x30)
+    if not xyz then return end
+    local x,y,z,w=xyz[1],xyz[2],xyz[3],f32(r+0x3c)
+    if not (x and y and z and w) or math.abs(x*x+y*y+z*z+w*w-1)>.01 then return end
+    b.rotation={x,y,z,w}
+    if not a.rotation then return {0,0,0} end
+    local q=a.rotation
+    if math.abs(x*q[1]+y*q[2]+z*q[3]+w*q[4])<.99995 then return end
+    local d=sub16(a.origin,b.origin)
+    local axis={-x,-y,-z}
+    local u=cross16(axis,d)
+    local v=cross16(axis,u)
+    for k=1,3 do d[k]=d[k]+2*(w*u[k]+v[k]) end
+    return d
+end
+local function blend22(h,sp,count,r,pos,t,sample)
+    local p,q=ptr(sp+0x28),ptr(sp+0x34)
+    if not p or not q or q%16~=0 or count<16 or count>140
+        or word(sp+0x2c)~=count or word(sp+0x38)~=count
+        or not (p+12*count<=q or q+16*count<=p)
+        or math.abs(p-sp)<0x3000 or math.abs(q-sp)<0x3000
+        or not accessible(p,12*count,true) or not accessible(q,16*count,true) then
+        h.pose22=nil;return "layout"
+    end
+    local hist=h.pose22
+    if not hist or hist.count~=count or h.frames<hist.frame or h.frames>hist.frame+1 then
+        hist={count=count,frame=h.frames,prev=false}
+        for i=1,3 do hist[i]={p=ffi.new("float[420]"),q=ffi.new("float[560]")} end
+        h.pose22=hist
+    end
+    hist.stamp=nowMs()
+    local a,b,out=hist[1],hist[2],hist[3]
+    if h.frames~=hist.frame then
+        a,b=b,a
+        hist[1],hist[2],hist.frame,hist.prev=a,b,h.frames,true
+    end
+    if not read22(p,b.p,count*12) or not read22(q,b.q,count*16) then h.pose22=nil;return "read" end
+    local alpha=h.phase
+    b.origin=triple(r+0x1c)
+    if dist(b.origin,pos)>.62 or (hist.prev and dist(a.origin,b.origin)>.55) then
+        h.pose22=nil;return "origin"
+    end
+    local change=origin23(a,b,r)
+    if not change then h.pose22=nil;return "basis" end
+    for i=0,3*count-1 do
+        local x=b.p[i]
+        if not finite(x) or math.abs(x)>8 then h.pose22=nil;return "position" end
+        if hist.prev then
+            local old=a.p[i]+change[i%3+1]
+            local d=x-old
+            if math.abs(d)>.65 then h.pose22=nil;return "jump" end
+            out.p[i]=old+alpha*d
+        end
+    end
+    for i=0,4*count-1,4 do
+        local norm,dot=0,0
+        for k=i,i+3 do
+            local x=b.q[k]
+            norm=norm+x*x
+            if hist.prev then dot=dot+x*a.q[k] end
+        end
+        if not finite(norm) or math.abs(norm-1)>.035 then h.pose22=nil;return "rotation" end
+        if hist.prev then
+            local sign=dot<0 and -1 or 1
+            local length=0
+            for k=i,i+3 do
+                local x=(1-alpha)*a.q[k]+sign*alpha*b.q[k]
+                out.q[k]=x
+                length=length+x*x
+            end
+            local scale=1/math.sqrt(length)
+            for k=i,i+3 do out.q[k]=out.q[k]*scale end
+        end
+    end
+    if not hist.prev then return "seed" end
+    -- Reconstruct one exported point to distinguish pose jumps from
+    -- motion of the jeep. This is measured before the final renderer.
+    local axis={b.rotation[1],b.rotation[2],b.rotation[3]}
+    local point={out.p[0],out.p[1],out.p[2]}
+    local u=cross16(axis,point)
+    local v=cross16(axis,u)
+    for k=1,3 do point[k]=point[k]+b.origin[k]+2*(b.rotation[4]*u[k]+v[k]) end
+    if t.draw and t.sample then
+        local jump=dist(sub16(point,t.draw),sub16(sample,t.sample))
+        t.jump=math.max(t.jump or 0,jump)
+        if jump>.025 then t.spikes=(t.spikes or 0)+1 end
+    end
+    t.draw=point
+    local correction=dist(change,rest)*(1-alpha)
+    if correction>.0001 then
+        t.applied=(t.applied or 0)+1
+        t.shift=math.max(t.shift or 0,correction)
+    end
+    if t.lastOrigin and dist(pos,t.last)<.0001 and dist(b.origin,t.lastOrigin)>.002 then
+        t.rebases=(t.rebases or 0)+1
+    end
+    t.lastOrigin=b.origin
+    ffi.copy(ffi.cast("void*",p),out.p,12*count)
+    ffi.copy(ffi.cast("void*",q),out.q,16*count)
+    return "blended"
+end
+local smooth21=true
+probe("pose_export",0x5452a5,"{{sig:0x5452a5:16:x}}",true,function(c)
+    if not ready or not next(seats15) then return end
+    local fp,sp,owner=addr(c.ebp),addr(c.esp),addr(c.esi)
+    if fp-sp<96 or fp-sp>111 or sp%16~=0 or word(fp+4)~=addr(fcse.base)+0x52171c then return end
+    local wrapper=ptr(owner+0x164)
+    local r=wrapper and ptr(wrapper+0x2c)
+    local h=r and seats15[r]
+    if not h or not h.phase or not h.single or not h.lastWorld or nowMs()-h.last>65 then return end
+    if h.pose22 and nowMs()-h.pose22.stamp>90 then h.pose22=nil end
+    local body=h.q.bodies[0]
+    if word(body+8)~=h.q.world or word(body+44)~=h.q.shared then return end
+    local pos=triple(body+0x130)
+    local chassis=triple(h.q.chassis+0x110)
+    if dist(chassis,h.lastVehicle)>.85 then return end
+    local delta=dist(pos,h.lastWorld)
+    if delta>.65 then return end
+    local sample={}
+    for k=1,3 do sample[k]=h.lastWorld[k]+h.phase*(pos[k]-h.lastWorld[k]) end
+    local key="bones"
+    local t=h[key] or {calls=0,repeats=0,chassisRepeats=0,vehicle=0,raw=0,lerp=0}
+    h[key]=t
+    if t.last then
+        local d=dist(pos,t.last)
+        local travel=dist(chassis,t.chassis)
+        if travel<.0001 then t.chassisRepeats=t.chassisRepeats+1 end
+        t.vehicle=math.max(t.vehicle,travel)
+        if d<.0001 then t.repeats=t.repeats+1 end
+        t.raw=math.max(t.raw,d)
+        t.lerp=math.max(t.lerp,dist(sample,t.sample))
+    end
+    local travel=dist(chassis,h.lastVehicle)
+    local relative=dist(sub16(pos,h.lastWorld),sub16(chassis,h.lastVehicle))
+    local full=false
+    if smooth21 and h.elapsed>.08 and not h.recover and h.shear<15 and delta<.40
+        and relative<.12 and word(r+0xd8)==h.q.shared and word(h.q.chassis+8)==h.q.world then
+        local n=word(owner+0x180) or 0
+        local status=blend22(h,sp,n,r,pos,t,sample)
+        t.rig=n
+        if status=="blended" then full=true;t.full=(t.full or 0)+1 end
+        t.status=status
+    else h.pose22=nil end
+    if not full then t.draw=nil end
+    if not full and smooth21 and h.elapsed>.45 and not h.recover and h.shear<15 and
+        travel>.008 and travel<.38 and delta<.40 and relative<.065 and
+        word(r+0xd8)==h.q.shared and word(h.q.chassis+8)==h.q.world then
+        local dest=sp+0x1c
+        local offset=vec(dest)
+        local count=word(owner+0x180)
+        if count and count>=1 and count<=140 and dist(offset,rest)<6 and accessible(dest,12,true) then
+            local weight=math.min(1,.24/math.max(delta,.001),math.max(0,(travel-.008)/.020))
+            local shift=delta*(1-h.phase)*weight
+            if shift>.0001 then
+                for k=1,3 do offset[k]=offset[k]+weight*(sample[k]-pos[k]) end
+                ffi.copy(ffi.cast("void*",dest),ffi.new("float[3]",offset),12)
+                t.applied=(t.applied or 0)+1
+                t.shift=math.max(t.shift or 0,shift)
+            end
+        end
+    end
+    t.calls=t.calls+1
+    t.last,t.sample,t.chassis=pos,sample,chassis
+end)
+
+-- Acceleration relative to gravity. Peak decay keeps braking detectable
+-- across several steps without locking the occupant into a sliding state.
+local function shear20(h,v,ax,g,dt)
+    local demand=0
+    if h.prevV then
+        local a=project16(ax,sub16(v,h.prevV))
+        demand=math.sqrt((a[1]/h.prevDt-g[1])^2+(a[2]/h.prevDt-g[2])^2)
+    end
+    h.prevV,h.prevDt=v,dt
+    h.shear=math.max(math.min(25,demand),(h.shear or 0)*math.exp(-dt*10))
+    return clamp19((h.shear-4)/6)
+end
+-- BEGIN SWEEP21
+-- Child 0 center (.135,.983,.059), half extents (.862,1.365,.289).
+local hood21={"hood",-.727,.997,.76,2.348,.15,.348,.016,true}
+local function wall21(p,x,z,r)
+    return x>=p[2]-r and x<=p[3]+r and z>=p[6]-r and z<p[7]+r
+end
+local function crosses21(p,a,b,r)
+    local gap=p[4]-r-a[2]
+    local travel=b[2]-a[2]
+    if travel<=0 or gap>travel or gap< -2*r-(p[5]-p[4]) then return false end
+    local t=math.max(0,gap/travel)
+    return wall21(p,a[1]+t*(b[1]-a[1]),a[3]+t*(b[3]-a[3]),r)
+end
+local function sweep21(p,part,old,u,dt,n)
+    local gap,held=99,false
+    if part.hi[2]+math.max(0,u[2]*dt)<p[4]-.005 then return gap,false end
+    for j=0,n do
+        local f=j/n
+        local x=part.a[1]+part.d[1]*f
+        local y=part.a[2]+part.d[2]*f
+        local z=part.a[3]+part.d[3]*f
+        local r=part.r
+        local d=p[4]-r-y
+        local t=math.max(0,d)/math.max(.0001,u[2])
+        local hit=t<=dt and d>=-r and wall21(p,x+t*u[1],z+t*u[3],r)
+        if old and d<0 and y<p[5]+.55 and wall21(p,x,z,r) then
+            local prev={old.a[1]+old.d[1]*f,old.a[2]+old.d[2]*f,old.a[3]+old.d[3]*f}
+            if old.held or crosses21(p,prev,{x,y,z},r) then
+                hit=true
+                if y>=p[4]-.01 then held=true end
+            end
+        end
+        if hit then gap=math.min(gap,d) end
+    end
+    return gap,held
+end
+local function brake21(gap,speed,dt)
+    if gap==99 then return 0 end
+    -- Discard closing speed only. Bounded recovery when already embedded.
+    local limit=gap>=0 and gap/dt or math.max(-2.8,12*gap)
+    return math.min(36,math.max(0,speed-limit))
+end
+-- END SWEEP21
+-- Type-11 constraint to an external stationary body is a candidate.
+-- Require zero inverse mass and almost zero linear and angular velocity.
+local function contact22(b,world)
+    local n,m=word(b+0x9c),word(b+0xa4)
+    if not n or not m then return end
+    n=n%65536
+    if n+m>32 then return end
+    local master,slave=ptr(b+0x98),ptr(b+0xa0)
+    for j=0,n+m-1 do
+        local k
+        if j<n then k=master and ptr(master+j*48) else k=slave and ptr(slave+4*(j-n)) end
+        local data=k and ptr(k+12)
+        if data and ptr(data)==addr(fcse.base)+0xefb750 then
+            local x,y=ptr(k+20),ptr(k+24)
+            local other=(x==b and y) or (y==b and x)
+            if other and other~=b and ptr(other+8)==world and word(other+0x19c)==0
+                and dist(triple(other+0x1a0),rest)<.01 and dist(triple(other+0x1b0),rest)<.01 then
+                return other
+            end
+        end
+    end
+end
+local function groundStep22(c,r,sp,h)
+    local age=nowMs()-h.start
+    local function finish(reason)
+        ground22[r]=nil
+        log("GROUND22 stop pawn="..hex(h.pawn).." reason="..reason.." steps="..h.steps)
+    end
+    if age<0 or age>8500 then return finish("end") end
+    if age<260 then return end
+    local delta=f32(sp+4)
+    if not delta or delta<=0 or delta>.06 then h.quiet=0;return end
+    local dt,mode,phase,count=step19(c,sp,delta)
+    if mode=="idle" then return end
+    if mode~="fixed" or count~=1 then h.quiet=0;return end
+    local flags=word(r+0xec)
+    local rb=root(r)
+    local world=rb and ptr(rb+8)
+    local actor=snapshot(h.actor,h.id)
+    if not flags or math.floor(flags/256)%256~=0 or not world or not actor or
+        (h.root and (h.root~=rb or h.world~=world)) then return finish("identity") end
+    local bodies=layout(r,world)
+    local gravity=triple(world+16)
+    if not bodies or bodies[0]~=rb or dist(gravity,{0,0,-9.81})>2 then return finish("layout") end
+    h.root,h.world=rb,world
+    local support,peak,vertical,spin=nil,0,0,0
+    local buf={}
+    for i=0,15 do
+        local b=bodies[i]
+        local m=motion19(b)
+        if not m or not m.v or not m.w or dist(m.com,actor)>4 or not m.inertia or m.inertia[3]<=0
+            or (h.bodies and h.bodies[i]~=b) then return finish("body") end
+        if dist(m.v,rest)>2 or dist(m.w,rest)>8 then h.quiet=0;return end
+        if core[i] then
+            local vt=ptr(b+0xd0)
+            if not vt or word(vt+0x48)~=addr(fcse.base)+0xb58c20 or not accessible(b+0x1a0,12,true) then return finish("class") end
+            support=support or contact22(b,world)
+            peak=math.max(peak,math.sqrt(m.v[1]^2+m.v[2]^2))
+            vertical=math.max(vertical,math.abs(m.v[3]))
+            spin=math.max(spin,dist(m.w,rest))
+            buf[i]=m.v
+        end
+    end
+    h.bodies=bodies
+    if support~=h.support then h.quiet=0;h.support=support end
+    if not support or peak>.80 or vertical>.16 or vertical>.035+.26*peak or spin>2.7 then h.quiet=0;return end
+    h.quiet=h.quiet+dt
+    if h.quiet<.095 or peak<.008 then return end
+    local loss=math.min(1-math.exp(-dt*18),dt*4.2/peak)*clamp19((.8-peak)/.4)
+    for i,v in pairs(buf) do
+        local out={v[1]*(1-loss),v[2]*(1-loss),v[3]}
+        ffi.copy(ffi.cast("void*",bodies[i]+0x1a0),ffi.new("float[3]",out),12)
+    end
+    h.steps=h.steps+1
+    if h.steps==1 or h.steps%30==0 then
+        log(string.format("GROUND22 grip pawn=%s steps=%d speed=%.3f vertical=%.3f loss=%.3f",hex(h.pawn),h.steps,peak,vertical,loss))
+    end
+end
+-- BEGIN SLUMP23
+-- Local targets guide velocities only. No root teleports, new joints,
+-- animation state changes, or extra support after the release.
+local targets23={
+    [0]={.135,-.990,.731},[7]={.135,-.938,.966},
+    [8]={.135,-.874,1.198},[9]={.135,-.682,1.470},
+    [10]={-.071,-.859,1.320},[11]={-.050,-.746,1.315},
+    [12]={.044,-.625,1.456},[13]={.341,-.859,1.320},
+    [14]={.320,-.746,1.315},[15]={.226,-.625,1.456}
+}
+local function ramp23(t)
+    t=math.max(0,math.min(1,t))
+    return t*t*(3-2*t)
+end
+local function aim25(points)
+    local l,r=points[12],points[15]
+    local x,y=(l[1]+r[1])*.5-.135,(l[2]+r[2])*.5+1.075
+    local len=math.sqrt(x*x+y*y)
+    if len<.24 or len>.8 or y<.14 then return end
+    local sx=math.max(-.60,math.min(.60,x/len))
+    return {sx,math.sqrt(1-sx*sx)}
+end
+local function guide23(i,initial,point,elapsed,dt,gravity,velocity,spin,aim)
+    local target=targets23[i]
+    if not target or elapsed>=.98 then return end
+    local weight=1-ramp23((elapsed-.48)/.50)
+    if aim then
+        local x,y=target[1]-.135,target[2]+1.075
+        if i==8 or i==7 then y=y+.038 end
+        local X=.135+x*aim[2]+y*aim[1]
+        local Y=-1.075+y*aim[2]-x*aim[1]
+        target={X,Y,target[3]}
+    end
+    local f=ramp23((elapsed-(i==9 and .08 or 0))/.49)
+    local gain=i==0 and 13 or (i<10 and 11 or 8)
+    local response=(1-math.exp(-dt*21))*weight
+    local cap=(i<10 and 17 or 13)*dt*weight
+    for k=1,3 do
+        local goal=initial[k]+f*(target[k]-initial[k])
+        local speed=math.max(-1.35,math.min(1.35,(goal-point[k])*gain))
+        -- Do not pull a sagging torso back upward toward its initial pose.
+        if k==3 and i<10 then speed=math.min(0,speed) end
+        local dv=(speed-velocity[k])*response-gravity[k]*dt*weight
+        velocity[k]=velocity[k]+math.max(-cap,math.min(cap,dv))
+        if i<10 then
+            local pitch=(k==1 and i>=7) and -.95*math.sin(math.pi*f) or 0
+            spin[k]=spin[k]+(pitch-spin[k])*response*(k==1 and .71 or .6)
+        end
+    end
+end
+-- END SLUMP23
+
+-- BEGIN SUPPORT24
+-- Finite inner edge of the forward ring. Sample the sternum itself
+-- instead of pushing the lower end of an upright chest capsule outwards.
+local function ledge24(p,r)
+    local x,y,z=p[1]-.135,p[2],p[3]
+    if math.abs(x)>.315 or y< -1.035 or y>-.61 or z<1.035 or z>1.31 then return end
+    local rim=-.915+1.22*x*x
+    local dx=math.max(0,math.abs(x)-.242)
+    local dy=math.max(0,rim-y,y+.674)
+    local rr=r*r-dx*dx-dy*dy
+    if rr<=0 then return end
+    local gap=z-1.057-math.sqrt(rr)
+    if gap<-.090 or gap>.067 then return end
+    return gap
+end
+local function support24(gap,v,w,g,dt,slip)
+    if not gap then return 0 end
+    local desired=gap<0 and math.min(.26,-gap*7) or -gap/dt
+    local load=math.min(3.6,math.max(0,desired-v[3]-g[3]*dt))
+    v[3]=v[3]+load
+    if gap>.016 or load<=0 then return 0 end
+    local speed=math.sqrt(v[1]^2+v[2]^2)
+    local mu=(speed<.40 and 1.23 or .66)*(1-.8*slip)
+    local drag=math.min(1,mu*math.min(load,dt*22)/math.max(.0001,speed))
+    v[1],v[2]=v[1]*(1-drag),v[2]*(1-drag)
+    local damp=math.exp(-dt*6*(1-slip))
+    for k=1,3 do w[k]=w[k]*damp end
+    return load
+end
+-- Remove rebound energy during the transition only. Leave forward
+-- motion, downward collapse and major impacts free.
+local function settle24(i,sec,dt,v,w,slip)
+    if sec<.34 or sec>=1.12 or slip>=1 or not (i==0 or i==7 or i==8 or i==9) then return end
+    if v[1]^2+v[2]^2+v[3]^2>9 or w[1]^2+w[2]^2+w[3]^2>144 then return end
+    local strength=math.min(1,(sec-.34)/.16,(1.12-sec)/.28)*(1-slip)
+    local fade=math.exp(-dt*strength*14)
+    if v[2]<0 then v[2]=v[2]*fade end
+    if v[3]>0 then v[3]=v[3]*fade end
+    v[1]=v[1]*math.sqrt(fade)
+    if w[1]>0 then w[1]=w[1]*fade end
+    w[3]=w[3]*math.sqrt(fade)
+end
+-- END SUPPORT24
+-- BEGIN SEAT24
+-- No AI access. Only use fresh ragdoll snapshots already verified against
+-- this chassis, with a matching front seat and distinct pawn identities.
+local function side24(slot,lp,tag,peers)
+    if slot~=2 and slot~=3 then return end
+    local nearest,dir,peer
+    for _,other in ipairs(peers) do
+        if other.slot==slot and other.pelvis then
+            local u=other.pelvis
+            local dx,dy,dz=lp[1]-u[1],lp[2]-u[2],lp[3]-u[3]
+            local d=dx*dx+dy*dy+dz*dz
+            if math.abs(dx)<.43 and math.abs(dy)<.62 and math.abs(dz)<.46 and (not nearest or d<nearest) then
+                nearest,peer=d,other
+                if math.abs(dx)>.038 then dir=dx<0 and -1 or 1
+                elseif math.abs(lp[2]-u[2])>.08 then
+                    dir=(slot==2 and -1 or 1)*(lp[2]>u[2] and 1 or -1)
+                else dir=tag<other.tag and -1 or 1 end
+            end
+        end
+    end
+    if peer then return dir,peer,math.abs(lp[1]-peer.pelvis[1]) end
+end
+local function clear24(i,slot,pelvis,pt,v,w,elapsed,dt,slip,dir,dx,peerAge)
+    if slot~=2 and slot~=3 or slip>.75 or pelvis[3]>.34 or pelvis[2]>.61 or pelvis[2]<-.24 then return end
+    local upper=i==7 or i==8 or i==9 or i==10 or i==13
+    -- Bias the first driver's upper-body fall toward the open side.
+    -- No assumption about whether a passenger actually takes over.
+    if not dir then
+        if not upper or slot~=2 or elapsed<.08 or elapsed>.64 or pt[3]<.22 or pt[1]<-.63 then return end
+        local lean=math.sin(math.pi*(elapsed-.08)/.56)*(1-slip)
+        if v[1]>-.43 and v[1]<.8 then v[1]=v[1]-math.min(v[1]+.43,dt*2.7*lean) end
+        if i==8 and w[2]>-.85 and w[2]<1 then w[2]=w[2]-math.min(w[2]+.85,dt*5*lean) end
+        return
+    end
+    -- Once two bodies occupy one seat, share the available space.
+    -- No pull to a saved pose or outward boost at the doorway.
+    local age=math.min(elapsed,peerAge)
+    if age>1.3 or dx>=.34 or (dir<0 and pelvis[1]<-.58) or (dir>0 and pelvis[1]>.78) then return end
+    if not upper and i~=0 and not (i>=1 and i<=6) then return end
+    local weight=math.min(1,(1.3-age)/.48)*(1-slip)
+    local tangent=dir*v[1]
+    local limit=math.min(.45,(.34-dx)*2.8)*(upper and 1 or ((i==0 or i==1 or i==4) and .85 or .45))
+    if tangent<limit and tangent>-.85 then
+        v[1]=v[1]+dir*math.min(limit-tangent,dt*5.2*weight)
+    end
+end
+-- END SEAT24
+-- Keep this callback below the FCSE LuaJIT 60-upvalue ceiling.
+-- BEGIN GEOMETRY25
+-- Only the upper annulus carries a forearm. The centre stays open.
+local function fore25(t,r,best)
+    if t[3]<1.194 or t[3]>1.41 then return best end
+    local rho=math.sqrt((t[1]-.135)^2+(t[2]+1.075)^2)
+    local d=math.max(0,.326-rho,rho-.422)
+    if d>=r then return best end
+    local gap=t[3]-1.243-math.sqrt(r*r-d*d)
+    if gap<-.060 or gap>.048 then return best end
+    return not best and gap or math.min(best,gap)
+end
+local function bearing25(h,i,gap,v,w,g,dt,slip)
+    if not gap then return end
+    -- Friction can only remove motion, and needs an upward reaction.
+    local target=gap<0 and math.min(.28,-8*gap) or -gap/dt
+    local impulse=math.max(0,math.min(3,target-v[3]-dt*g[3]))
+    v[3]=v[3]+impulse
+    if impulse<=0 or gap>.012 then return end
+    local speed=math.sqrt(v[1]^2+v[2]^2)
+    local drag=math.min(1,math.min(impulse,dt*19)*(speed<.42 and 1.35 or .71)*(1-.87*slip)/math.max(.001,speed))
+    v[1],v[2]=v[1]*(1-drag),v[2]*(1-drag)
+    for k=1,3 do w[k]=w[k]*math.exp(-dt*7*(1-slip)) end
+    if i==11 then h.leftArm=(h.leftArm or 0)+dt else h.rightArm=(h.rightArm or 0)+dt end
+    h.bearing=true
+end
+-- Driver hand pairs give a wheel centred near (-.370,.466,.488).
+-- Rotate around the lateral axis, then find the closest point on the rim.
+local function wheel25(t,r,best)
+    if t[1]<-.86 or t[1]>.12 or t[2]<.17 or t[2]>.8 or t[3]<.06 or t[3]>.95 then return best end
+    local x,y,z=t[1]+.370,t[2]-.466,t[3]-.488
+    local a,b=.258819,.965926
+    local up,depth=y*a+z*b,y*b-z*a
+    local radial=math.sqrt(x*x+up*up)
+    if radial<.015 then return best end
+    local dr=radial-.233
+    local len=math.sqrt(dr*dr+depth*depth)
+    local gap=len-r-.019
+    if gap>.036 or (best and gap>=best.gap) then return best end
+    if len<.001 then return {gap=gap,n={0,-b,a}} end
+    local f=dr/(radial*len)
+    return {gap=gap,n={x*f,up*f*a+depth*b/len,up*f*b-depth*a/len}}
+end
+local function rim25(contact,v,g,dt,age)
+    if not contact then return 0 end
+    local n=contact.n
+    local approach=0
+    for k=1,3 do approach=approach+n[k]*(v[k]+dt*g[k]) end
+    local gap=contact.gap
+    local target=gap<0 and math.min(.46,-gap*10) or -gap/dt
+    local impulse=math.min(3.2,math.max(0,target-approach))*math.min(1,age/.18)
+    for k=1,3 do v[k]=v[k]+n[k]*impulse end
+    return impulse
+end
+-- END GEOMETRY25
+-- Resolve the head before the spine so neck contacts are available
+-- to the torso in the same step. All velocity writes still commit last.
+local function neck25(stats,i,v,spin,dt)
+    local n=stats.neck
+    if not n or (i~=7 and i~=8 and i~=9) then return end
+    if i~=9 then
+        local share=math.min(12*dt,.21,stats.neckDv*(i==8 and .36 or .17))
+        for k=1,3 do v[k]=v[k]+n[k]*share end
+    end
+    local scale=1-math.min(.22,dt*10,stats.neckDv*.32)
+    for k=1,3 do spin[k]=spin[k]*scale end
+end
+-- BEGIN CONTACT26
+-- Local rounded solids from fishing hull 8e4fe89e. Keep the
+-- deepest sample per solid, including the side and top of each rail.
+-- Coordinates are in the hull basis, independent of the original seat.
+local function box31(hits,key,x,y,z,r,hx,hy,hz,ax,ay,az,tilt)
+    local dx,dy,dz=math.abs(x)-hx,math.abs(y)-hy,math.abs(z)-hz
+    if math.max(dx,dy,dz)>r+.10 then return end
+    local nx,ny,nz=math.max(dx,0),math.max(dy,0),math.max(dz,0)
+    local len=math.sqrt(nx*nx+ny*ny+nz*nz)
+    if len>.00001 then
+        nx,ny,nz=nx/len,ny/len,nz/len
+    else
+        len=math.max(dx,dy,dz)
+        nx,ny,nz=0,0,0
+        if len==dz then nz=1 elseif len==dx then nx=1 else ny=1 end
+    end
+    local gap=len-r
+    if gap>.10 or (hits[key] and hits[key].gap<=gap) then return end
+    if x<0 then nx=-nx end
+    if y<0 then ny=-ny end
+    if z<0 then nz=-nz end
+    if tilt then nx,nz=.985*nx+.174*nz,-.174*nx+.985*nz end
+    hits[key]={gap=gap,x=nx,y=ny,z=nz,ax=ax,ay=ay,az=az}
+end
+local function boat31(hits,part,t,r,elapsed,s)
+    local x,y,z=part.a[1]+t*part.d[1],part.a[2]+t*part.d[2],part.a[3]+t*part.d[3]
+    local ax,ay,az=(t-.5)*part.d[1],(t-.5)*part.d[2],(t-.5)*part.d[3]
+    local side=x<0 and -1 or 1
+    local u=math.abs(x)
+    -- Children 2,3,9,10. Flared hull with narrower, rising starboard bow.
+    local bow=math.max(0,math.min(1.02,y-.87))
+    local top=.195+(side==1 and .106*bow or 0)
+    local inset=(side==1 and .766 or .733)+.36*math.min(top,math.max(-.19,z))-.198*bow
+    local outside=(side==1 and .922 or .93)+.30*math.min(top,math.max(-.19,z))-.195*bow
+    local floor=-.192+.077*bow
+    if y> -3.10 and y<1.89 and u<inset+.04 and z>floor-.12 then
+        local gap=z-floor-r
+        if not hits.deck or gap<hits.deck.gap then
+            hits.deck={gap=gap,x=0,y=bow>0 and -.077 or 0,z=bow>0 and .997 or 1,ax=ax,ay=ay,az=az}
+        end
+    end
+    if u>.30 and z<top+r+.11 then
+        local key=side<0 and "port" or "starboard"
+        local prev=hits[key]
+        box31(hits,key,x-side*(outside+inset)*.5,y+.60,z-(top-.31)*.5,r,(outside-inset)*.5,2.49,(top+.31)*.5,ax,ay,az)
+        local a=hits[key]
+        if a and a~=prev then
+            a.y=a.y+side*.195*a.x*(bow>0 and 1 or 0)
+            a.z=a.z-side*.36*a.x
+            local n=math.sqrt(a.x*a.x+a.y*a.y+a.z*a.z)
+            a.x,a.y,a.z=a.x/n,a.y/n,a.z/n
+        end
+    end
+    -- Helm base (6), longitudinal port bench (7) and tilted back (0).
+    -- Ease an initially seated pelvis onto the cushion without a launch.
+    if y> -1.84 and y<.29 then
+        if x>.20 then
+            local cushion=.14
+            if s.kind=="helm" then
+                cushion=cushion-math.min(.09,math.max(0,cushion-s.height))*clamp19(1-elapsed/.48)
+            end
+            box31(hits,"helm",x-.648,y+.721,z-(cushion-.19)*.5,r,.156,.284,(cushion+.19)*.5,ax,ay,az)
+            local dx,dz=x-.827,z-.492
+            box31(hits,"back",.985*dx-.174*dz,y+.721,.174*dx+.985*dz,r,.054,.282,.298,ax,ay,az,true)
+        elseif x< -.15 then
+            box31(hits,"bench",x+.634,y+.778,z+.015,r,.178,.798,.166,ax,ay,az)
+        end
+    end
+    if y< -2.63 then box31(hits,"stern",x,y+3.044,z+.117,r,.844,.052,.316,ax,ay,az) end
+    if y>.96 then box31(hits,"mount",x,y-1.845,z-.688,r,.475,.465,.762,ax,ay,az) end
+end
+local function solve31(hits,v,w,g,dt,stats)
+    -- Stable order. Account for the tangential speed of rotating limbs.
+    for _,key in ipairs({"deck","helm","bench","back","port","starboard","stern","mount"}) do
+        local a=hits[key]
+        if a then
+            local x,y,z=a.x,a.y,a.z
+            local rx,ry,rz=a.ay*z-a.az*y,a.az*x-a.ax*z,a.ax*y-a.ay*x
+            local speed=x*(v[1]+g[1]*dt)+y*(v[2]+g[2]*dt)+z*(v[3]+g[3]*dt)
+                +rx*w[1]+ry*w[2]+rz*w[3]
+            local dv=normal16(a.gap,speed,dt)
+            if dv>0 then
+                local scale=22
+                local push=dv/(1+scale*(rx*rx+ry*ry+rz*rz))
+                v[1],v[2],v[3]=v[1]+push*x,v[2]+push*y,v[3]+push*z
+                w[1],w[2],w[3]=w[1]+scale*push*rx,w[2]+scale*push*ry,w[3]+scale*push*rz
+                stats[key.."31"]=(stats[key.."31"] or 0)+1
+            end
+        end
+    end
+end
+local function lateral26(s,p)
+    local x,y=p[1]-s.p[1],p[2]-s.p[2]
+    return x*s.y-y*s.x,x*s.x+y*s.y
+end
+local function outside26(s,p)
+    if not p then return true end
+    if s.fishing then
+        return math.abs(p[1])>1.02 or p[2]< -3.13 or p[2]>1.96 or p[3]< -.34 or p[3]>2.36
+    end
+    local x,y=lateral26(s,p)
+    return math.abs(x)>s.span or y< -s.span or y>1.25 or p[3]<s.floor-.1 or p[3]>s.p[3]+1.18
+end
+local function contacts26(s,i,part,spin,pair,dt,g,slip,elapsed,stats)
+    local gap,back=99,99
+    local hits=s.fishing and {}
+    local v,w={},{}
+    local lower=i==2 or i==3 or i==5 or i==6
+    if hits then
+        local radius=part.r-((i==0 or i==7 or i==8) and .012 or .005)
+        local samples=(part.len or 0)>.04 and 4 or 2
+        for j=0,samples do boat31(hits,part,j/samples,radius,elapsed,s) end
+        for _,a in pairs(hits) do if a.z>.65 then gap=math.min(gap,a.gap) end end
+    else
+    for sample=0,2 do
+        local tip={}
+        for k=1,3 do tip[k]=part.a[k]+part.d[k]*sample*.5 end
+        local x,y=lateral26(s,tip)
+        local z,r=tip[3],part.r
+        if math.abs(x)<s.span and y> -s.span and y<1.25 and z>s.floor-.12 then
+            gap=math.min(gap,z-r-s.floor)
+        end
+        if not s.deck and not lower and math.abs(x)<.33 and y>-.28 and y<.43 and z>s.height-.055 then
+            gap=math.min(gap,z-r-s.height)
+        end
+        if not s.deck and not lower and math.abs(x)<.32 and y>-.37 and z>s.height and z<s.height+.66 then
+            back=math.min(back,y+.24-r)
+        end
+    end
+    end
+    local grip=clamp19((.035-gap)/.04)*(1-.77*slip)
+    local settle=math.max(0,1-elapsed/.25)
+    for k=1,3 do
+        v[k]=part.v[k]
+        if k<3 then v[k]=resist16(v[k],22*grip+14*settle,10*grip+16*settle,dt) end
+        if pair then v[k]=v[k]+pair[k] end
+        w[k]=resist16(spin[k],4*grip,75,dt)
+    end
+    if hits then solve31(hits,v,w,g,dt,stats) end
+    if s.marine and elapsed<.18 and slip<.3 then
+        -- Bound early relative velocity without imposing a pose or
+        -- overwriting the boat's point velocity. Allow downward collapse.
+        local blend=clamp19((.18-elapsed)/.09)
+        for k=1,3 do
+            local limit=(i<10 and 1.05 or 1.85)
+            local clipped=math.max(k==3 and -3.2 or -limit,math.min(k==3 and .72 or limit,v[k]))
+            v[k]=v[k]+blend*(clipped-v[k])
+            w[k]=w[k]+blend*(math.max(-11,math.min(11,w[k]))-w[k])
+        end
+    end
+    if hits then
+        neck25(stats,i,v,w,dt)
+        return v,w,gap
+    end
+    local speed=(v[1]+g[1]*dt)*s.x+(v[2]+g[2]*dt)*s.y
+    local push=normal16(back,speed,dt)
+    v[1],v[2]=v[1]+s.x*push,v[2]+s.y*push
+    v[3]=v[3]+normal16(gap,v[3]+g[3]*dt,dt)
+    neck25(stats,i,v,w,dt)
+    return v,w,gap
+end
+-- END CONTACT26
+-- BEGIN WATER27
+-- GetWaterHeight: 330A50 -> 64A20 (64 m cell) -> 3334A0.
+-- Read-only lookup. The game returns -1000000 for dry/missing cells.
+function water27.level(pos)
+    if not water27.ok or not pos then return end
+    local base=addr(fcse.base)
+    local grid=ptr(base+0x1607b9c)
+    if not grid then return end
+    local sx,sy=word(base+0xf95cac),word(base+0xf95cb0)
+    local pitch,arr=word(grid+8),ptr(grid+0x20)
+    local x,y=pos[1],pos[2]
+    if not sx or not sy or not pitch or not arr or sx>65536 or sy>65536
+        or pitch<math.ceil(sx/64) or pitch>1024 or x<0 or y<0 or x>=sx or y>=sy then return end
+    local cell=ptr(arr+4*(math.floor(y/64)*pitch+math.floor(x/64)))
+    local flags=cell and word(cell+0x28)
+    if not flags or flags%65536==0 then return end
+    local height=f32(cell+0x2c)
+    if height and height> -200 and height<2000 then return height end
+end
+-- A partially submerged segment displaces a fraction of its volume.
+-- Integrate velocity only. Torso displaces more per kg than extremities.
+function water27.force(i,z,level,v,w,dt,g)
+    local radius=core[i] and .14 or i==9 and .105 or dims17[i][1]
+    local wet=clamp19(.5+(level-z)/(2*radius))
+    if wet<=0 then return end
+    -- Support the trunk and let distal segments trail below it.
+    -- Hands and feet have slight negative buoyancy near the surface.
+    -- Retain deeper lift and water-entry damping for recovery.
+    local deep=clamp19((level-z-.18)/.55)
+    local limb=not core[i] and i~=9
+    local tip=i==3 or i==6 or i==12 or i==15
+    local lower=i==2 or i==5 or i==11 or i==14
+    local lift=(core[i] and 1.98 or i==9 and 1.78 or tip and .95 or lower and 1.07 or 1.18)+.18*deep
+    local drag=math.exp(-dt*wet*(limb and 1.95 or 2.25))
+    local rot=math.exp(-dt*wet*(limb and 2.25 or 3.5))
+    local rate=v[3]<0 and 6.6 or 5.6-1.25*deep
+    local vz=v[3]*math.exp(-dt*wet*rate)+dt*g*wet*lift
+    return {v[1]*drag,v[2]*drag,vz},{w[1]*rot,w[2]*rot,w[3]*rot}
+end
+function water27.step(c,r,sp,h)
+    local function drop(reason)
+        log("FLOAT28 stop pawn="..hex(h.pawn).." reason="..reason.." steps="..h.steps)
+        water27.pool[r]=nil
+    end
+    local now=nowMs()
+    if now<h.start or now<(h.nextCheck or 0) then return end
+    local delta=f32(sp+4)
+    if not delta or delta<=0 or delta>.06 then return end
+    local dt,mode,_,count=step19(c,sp,delta)
+    if mode~="fixed" or not count or count<1 or count>3 then return end
+    local flags=word(r+0xec)
+    local rb=root(r)
+    local world=rb and ptr(rb+8)
+    local actor=snapshot(h.actor,h.id)
+    if not actor then return drop("actor") end
+    if h.root and ((rb and h.root~=rb) or (world and h.world~=world)) then return drop("root_world") end
+    if not world or not flags or math.floor(flags/256)%256~=0 then
+        if not h.waitSince then
+            h.waitSince=now
+            log("FLOAT29 waiting pawn="..hex(h.pawn).." steps="..h.steps)
+        end
+        if now-h.waitSince>750 then return drop("inactive_timeout") end
+        return true
+    end
+    if h.waitSince then
+        log("FLOAT29 resumed pawn="..hex(h.pawn).." steps="..h.steps)
+        h.waitSince=nil
+    end
+    local p=triple(rb+0x130)
+    if dist(p,actor)>4 then return drop("position") end
+    h.root,h.world=rb,world
+    local level=water27.level(p)
+    if not h.checked then
+        h.checked=true
+        log("WATER27 check pawn="..hex(h.pawn).." pos="..fmt(p).." surface="..tostring(level or "dry"))
+    end
+    if not level or p[3]>level+1.6 or p[3]<level-20 then
+        h.nextCheck=now+85
+        if h.wet then log("WATER27 exit pawn="..hex(h.pawn));h.wet=false end
+        return
+    end
+    local bodies=layout(r,world)
+    local g=triple(world+16)
+    if not bodies or bodies[0]~=rb or dist(g,{0,0,-9.81})>2 then return drop("layout") end
+    local out,n={},0
+    local limbs,depthSum,spinSum=0,0,0
+    for i=0,15 do
+        local b=bodies[i]
+        local vt=ptr(b+0xd0)
+        local m=motion19(b)
+        if (h.bodies and h.bodies[i]~=b) or not vt or word(vt+0x48)~=addr(fcse.base)+0xb58c20
+            or not m or dist(m.com,p)>1.65 or dist(m.v,rest)>45 or dist(m.w,rest)>90
+            or not m.inertia or m.inertia[3]<.025 or m.inertia[3]>4
+            or not accessible(b+0x1a0,28,true) then return drop("body_"..i) end
+        local surface=level
+        if math.floor(m.com[1]/64)~=math.floor(p[1]/64) or math.floor(m.com[2]/64)~=math.floor(p[2]/64) then
+            surface=water27.level(m.com)
+        end
+        if surface then
+            if (h.steps+1)%120==0 and not core[i] and i~=9 then
+                limbs=limbs+1
+                depthSum=depthSum+surface-m.com[3]
+                spinSum=spinSum+dist(m.w,rest)
+            end
+            local v,w=water27.force(i,m.com[3],surface,m.v,m.w,dt,-g[3])
+            if v then out[b]={v,w};n=n+1 end
+        end
+    end
+    h.bodies=bodies
+    if n==0 then return end
+    local refresh=now>=(h.nextRefresh or 0)
+    for b,d in pairs(out) do
+        ffi.copy(ffi.cast("void*",b+0x1a0),ffi.new("float[3]",d[1]),12)
+        ffi.copy(ffi.cast("void*",b+0x1b0),ffi.new("float[3]",d[2]),12)
+        if refresh then refresh19(b) end
+    end
+    if refresh then h.nextRefresh=now+350 end
+    h.steps=h.steps+1
+    local depth=level-p[3]
+    if limbs>0 then
+        log(string.format("FLOAT30 pawn=%s steps=%d pelvis_depth=%.3f limb_mean_depth=%.3f limb_mean_rad_s=%.3f",
+            hex(h.pawn),h.steps,depth,depthSum/limbs,spinSum/limbs))
+    end
+    if depth>.35 then h.deep=true end
+    if h.deep and depth<=.14 then
+        h.deep=false
+        log(string.format("FLOAT28 surfaced pawn=%s depth=%.3f steps=%d",hex(h.pawn),depth,h.steps))
+    end
+    if not h.wet or h.steps%30==0 then
+        log(string.format("WATER27 wet pawn=%s level=%.3f pelvis_z=%.3f submerged=%d steps=%d",hex(h.pawn),level,p[3],n,h.steps))
+    end
+    h.wet=true
+    return true
+end
+-- END WATER27
+-- BEGIN CONTACT32
+function fleet32.outside(p,lp)
+    return not lp or math.abs(lp[1]-p.c)>p.w+.18 or lp[2]<p.y0-.20 or lp[2]>p.y1+.18
+        or lp[3]<p.f-.15 or lp[3]>p.top
+end
+function fleet32.contact(s,i,part,spin,pair,dt,g,slip,elapsed,stats)
+    local p=s.fleet
+    local hits={}
+    local gap=99
+    local r=part.r-((i==0 or i==7 or i==8) and .009 or .004)
+    local pad=math.min(.48,dt*(math.abs(part.v[1])+math.abs(part.v[2])+math.abs(part.v[3])))
+    local samples=part.len>.04 and 4 or 2
+    for k,b in ipairs(p.panels) do
+        local near=true
+        for j=1,3 do
+            if part.lo[j]>b[j+1]+b[j+4]+.105+pad or part.hi[j]<b[j+1]-b[j+4]-.105-pad then near=false;break end
+        end
+        if near then
+            local d=part.d
+            for j=0,samples do
+                local t=j/samples
+                box31(hits,k,part.a[1]+t*d[1]-b[2],part.a[2]+t*d[2]-b[3],part.a[3]+t*d[3]-b[4],
+                    r+pad,b[5],b[6],b[7],(t-.5)*d[1],(t-.5)*d[2],(t-.5)*d[3])
+            end
+            local hit=hits[k]
+            if hit then hit.gap=hit.gap+pad end
+            if hit and hit.z>.65 then gap=math.min(gap,hit.gap) end
+        end
+    end
+    local v,w={},{}
+    local grip=clamp19((.035-gap)/.04)*(1-.77*slip)
+    local settle=math.max(0,1-elapsed/.25)
+    for j=1,3 do
+        local u=part.v[j]
+        if j<3 then u=resist16(u,22*grip+14*settle,10*grip+16*settle,dt) end
+        v[j]=u+(pair and pair[j] or 0)
+        w[j]=resist16(spin[j],4*grip,75,dt)
+    end
+    -- Reuse the v0.31 off-centre contact response in panel order.
+    for k,b in ipairs(p.panels) do
+        local a=hits[k]
+        if a then
+            local x,y,z=a.x,a.y,a.z
+            local rx,ry,rz=a.ay*z-a.az*y,a.az*x-a.ax*z,a.ax*y-a.ay*x
+            local speed=x*(v[1]+g[1]*dt)+y*(v[2]+g[2]*dt)+z*(v[3]+g[3]*dt)+rx*w[1]+ry*w[2]+rz*w[3]
+            -- Stop closing motion at the face without turning overshoot
+            -- into an outward launch. Cap the response on hard impacts.
+            local closing=math.min(10,math.max(0,-speed-math.max(0,a.gap)/dt))
+            local dv=math.max(closing,normal16(a.gap,speed,dt))
+            if dv>0 then
+                local push=dv/(1+22*(rx*rx+ry*ry+rz*rz))
+                v[1],v[2],v[3]=v[1]+push*x,v[2]+push*y,v[3]+push*z
+                w[1],w[2],w[3]=w[1]+22*push*rx,w[2]+22*push*ry,w[3]+22*push*rz
+                p.count[k]=(p.count[k] or 0)+1
+            end
+        end
+    end
+    neck25(stats,i,v,w,dt)
+    return v,w,gap
+end
+function fleet32.report(p,pawn,elapsed)
+    local fields={}
+    for k,b in ipairs(p.panels) do
+        fields[k]=b[1].."="..(p.count[k] or 0)
+    end
+    p.count={}
+    log(string.format("CONTACT32 pawn=%s profile=%s zone=%s t=%.2f %s",hex(pawn),p.name,p.zone,elapsed,table.concat(fields," ")))
+end
+-- END CONTACT32
+
+
+local ride24={
+    fleet32=fleet32,
+    outside26=outside26,contacts26=contacts26,
+    bolster25=function(p,u,r)
+        if u[2]<.12 or u[2]>.52 or u[1]<p[2] or u[1]>p[3] then return end
+        local f=math.min(1,(u[2]-.12)/.245)
+        local edge=math.min(1,(u[1]-p[2])/.06,(p[3]-u[1])/.06)
+        local gap=face16(p,u,r,3,1)
+        if gap==99 then return end
+        return gap-.034*f*edge
+    end,
+    order={9,8,7,0,1,2,3,4,5,6,10,11,12,13,14,15},neck25=neck25,
+    fore25=fore25,bearing25=bearing25,wheel25=wheel25,rim25=rim25,
+    side24=side24,
+    clear24=clear24,
+    ledge24=ledge24,
+    settle24=settle24,
+    support24=support24,
+    guide23=guide23,aim25=aim25,
+    targets23=targets23,
+    groundStep22=groundStep22,
+    shear20=shear20,
+    step19=step19,
+    ring22=ring22,
+    sweep21=sweep21,
+    brake21=brake21,
+    solve19=solve19,
+    same19=same19,
+    shape19=shape19,
+    motion19=motion19,
+    active19=active19,
+    refresh19=refresh19,
+    face16=face16,
+    normal16=normal16,
+    resist16=resist16,
+    project16=project16,
+    cross16=cross16,
+    sub16=sub16,
+}
+probe("seat_support",0x4b4d60,"{{sig:0x4b4d60:16:x}}",true,function(c)
+    if not ready or not (next(seats15) or next(ground22) or next(water27.pool)) then return end
+    local r,sp=addr(c.ecx),addr(c.esp)
+    local h=seats15[r]
+    local swimmer=water27.pool[r]
+    if not (h or ground22[r] or swimmer) or word(sp)~=addr(fcse.base)+0x49d556 then return end
+    -- When a switch briefly unbinds the wrapper, do not touch the
+    -- bodies until that physics component resolves to this actor again.
+    if swimmer and swimmer.pendingOwner and (not h or h.q.standing) then
+        local ent,id=water27.owner(swimmer.pendingComp,r)
+        if not ent and nowMs()-swimmer.pendingOwner<750 then return end
+        if ent~=swimmer.actor or id~=swimmer.id then
+            log("OWNER29 stop pawn="..hex(swimmer.pawn).." reason=rebind_failed")
+            water27.pool[r],seats15[r],ground22[r]=nil,nil,nil
+            return
+        end
+        swimmer.physics=swimmer.pendingComp
+        swimmer.pendingOwner,swimmer.pendingComp=nil,nil
+        log("OWNER29 resumed pawn="..hex(swimmer.pawn).." steps="..swimmer.steps)
+    end
+    if not h then
+        if swimmer and water27.step(c,r,sp,swimmer) then return end
+        if ground22[r] then ride24.groundStep22(c,r,sp,ground22[r]) end
+        return
+    end
+    local start=nowMs()
+    local function stop(reason)
+        log("RIDE_STOP pawn="..hex(h.pawn).." reason="..reason.." last_world="..fmt(h.lastWorld).." last_vehicle="..fmt(h.lastVehicle).." last_local="..fmt(h.lastLocal))
+        seats15[r]=nil
+        emit("SUPPORT_STOP",h.pawn,"frames="..h.frames.." reason="..reason)
+    end
+    local dt=f32(sp+4)
+    if not dt or dt<=0 or dt>.060 then h.bearing=false;h.pose22=nil;h.cache=nil;h.phase=nil;h.prevV=nil;return end
+    local mode,phase,count
+    dt,mode,phase,count=ride24.step19(c,sp,dt)
+    h.phase=phase
+    if count~=0 then h.single=count==1 end
+    if count~=0 and count~=1 then h.pose22=nil end
+    if dt==0 then h.skips=(h.skips or 0)+1;return end
+    local q=h.q
+    local b=q.chassis
+    local flags=word(r+0xec)
+    if not flags or math.floor(flags/256)%256~=0 then return stop("inactive") end
+    local cf=transform13(b)
+    if not cf or word(b+8)~=q.world or word(b+44)~=(q.seat.filter or q.shared-2)
+        or dist(snapshot(h.boat,h.vid),cf.o)>6 or dist(snapshot(h.actor,h.id),cf.o)>12
+        or (not q.standing and word(r+0xd8)~=q.shared) then return stop("identity") end
+    local live=layout(r,q.world)
+    local g,v,w,o=triple(q.world+16),triple(b+0x1a0),triple(b+0x1b0),triple(b+0x130)
+    if not live or dist(g,rest)>25 or dist(g,rest)<1 or dist(v,rest)>35
+        or dist(w,rest)>5 or dist(o,cf.o)>3 then return stop("motion") end
+    local vel,motions={},{}
+    local lastClass
+    for i=0,15 do
+        local a=live[i]
+        local vt=ptr(a+0xd0)
+        if a~=q.bodies[i] or not vt or (vt~=lastClass and word(vt+0x48)~=addr(fcse.base)+0xb58c20)
+            or word(a+44)~=q.shared then return stop("body_"..i) end
+        lastClass=vt
+        local m=ride24.motion19(a)
+        if not m then return stop("read") end
+        motions[i]=m
+        vel[i]=m.v
+        local im=m.inertia
+        if dist(vel[i],rest)>45 or not im or im[3]<.025 or im[3]>4 then return stop("speed_mass") end
+    end
+    local lp=local13(cf,motions[0].com)
+    local activity=ride24.active19(live[0])
+    local moved=dist(h.lastVehicle,cf.o)
+    local bodyMove=dist(h.lastWorld,motions[0].com)
+    local previous=h.lastLocal
+    h.lastWorld,h.lastVehicle,h.lastLocal=motions[0].com,cf.o,lp
+    if h.activity~=activity then
+        log("RIDE_STATE pawn="..hex(h.pawn).." island_bits="..activity.." world="..fmt(h.lastWorld).." chassis="..fmt(cf.o))
+        h.activity=activity
+    end
+    local turret=q.seat.turret
+    local wall=turret and bed18[4] or panels14[6]
+    local generic=q.seat.auto
+    local radius=q.seat.caps[0].r
+    local inside,beside,lowSide,sill,side,recover
+    if generic then
+        if q.seat.fleet then
+            if ptr(b+16)~=q.seat.fleet.shape then return stop("shape_changed32") end
+            if ride24.fleet32.outside(q.seat.fleet,lp) then return stop("clear32") end
+        elseif ride24.outside26(q.seat,lp) then return stop("clear_auto") end
+    else
+    sill=turret and bed18[2][7] or left17[7]
+    if not lp or lp[3]<-.20 then return stop("outside") end
+    side=lp[1]<.10 and -1 or 1
+    local rim=turret and (side<0 and bed18[2] or bed18[3]) or (side<0 and left17 or right17)
+    if not turret and not h.hood and (lp[2]<-.215 or lp[2]>.665) then
+        sill=lp[2]<-.215 and .64 or .52
+    end
+    local edge=side<0 and rim[3] or rim[2]
+    inside=side*(edge-lp[1])
+    beside=lp[2]>=rim[4]-radius and lp[2]<=rim[5]+radius
+    lowSide=beside and lp[3]<sill+radius
+    if inside<0 and previous and h.cache and beside and side*(edge-previous[1])>=0 then
+        local f=(edge-previous[1])/(lp[1]-previous[1])
+        lowSide=previous[3]+f*(lp[3]-previous[3])<sill+radius-.005
+        h.sideCross=lowSide and side or nil
+    end
+    if inside>=0 or not beside then h.sideCross=nil end
+    if h.sideCross==side and lp[3]>sill+radius+.08 then h.sideCross=nil end
+    if inside<-(turret and .09 or .17) and not h.sideCross and lp[3]>=sill+radius-.005 then return stop("clear_side") end
+    if inside<-.45 or (inside<-.25 and not h.sideCross) then return stop("outside") end
+    recover=false
+    if previous and h.cache and lp[2]>wall[4] and lp[2]<wall[5]+.45
+        and wall21(wall,lp[1],lp[3],radius) and dist(lp,previous)<.85 then
+        recover=h.recover or crosses21(wall,previous,lp,radius)
+    end
+    if recover and not h.recover then
+        h.recoverStart=h.elapsed
+        log("CROSS21 pawn="..hex(h.pawn).." prev="..fmt(previous).." now="..fmt(lp))
+    end
+    if recover and h.elapsed-h.recoverStart>.45 then return stop("recovery_timeout") end
+    h.recover=recover
+    if not recover then
+        if turret and lp[2]>wall[5]+.03 and lp[3]>wall[7]+radius then return stop("clear_partition") end
+        if not turret and not h.hood and lp[2]>.75 and lp[3]>=wall[7]+radius-.005
+            and previous and not crosses21(wall,previous,lp,radius) then
+            h.hood=true
+            log("HOOD21 pawn="..hex(h.pawn).." entry="..fmt(lp))
+        end
+        if h.hood and lp[2]<.60 then h.hood=false end
+        if h.hood and lp[2]>hood21[5]+radius then return stop("clear_hood") end
+        if turret then
+            if lp[2]<-2.45 or lp[2]>-.32 or lp[3]>1.65 then return stop("outside_turret") end
+        elseif lp[2]<-.42 or (not h.hood and (lp[2]>.87 or lp[3]>1)) or lp[3]>2 then return stop("outside") end
+    end
+    end
+    local ax=cf.a
+    local gravity=ride24.project16(ax,g)
+    local slot=q.seat.index
+    local seat,back=panels14[slot],panels14[slot+2]
+    local dash,floor=panels14[6],panels14[1]
+    local other=panels14[5-slot]
+    local elapsed=h.elapsed or 0
+    local startup=math.max(0,1-elapsed/.16)
+    local slip=ride24.shear20(h,v,ax,gravity,dt)*clamp19((elapsed-.18)/.3)
+    h.peakShear=math.max(h.peakShear or 0,h.shear)
+    h.maxSlip=math.max(h.maxSlip or 0,slip)
+    if turret and not h.slumpEnd then
+        local impact=h.shear>13 or dist(w,rest)>2.6 or dt>.04
+        if not impact and elapsed<.98 then
+            for i in pairs(ride24.targets23) do
+                local m=motions[i]
+                local rel=ride24.sub16(ride24.sub16(m.v,v),ride24.cross16(w,ride24.sub16(m.com,o)))
+                if dist(rel,rest)>(i<10 and 5 or 8) or dist(m.w,rest)>32 then impact=true;break end
+            end
+        end
+        if elapsed>=.98 or impact or lp[3]<.39 or lp[2]<-1.55 or lp[2]>-.65 then
+            h.slumpEnd=true
+            h.slumpImpact=impact
+            h.cleanFade=elapsed>=.98 and not impact
+            log(string.format("SLUMP23 pawn=%s sec=%.3f release=%s pelvis=%s",hex(h.pawn),elapsed,
+                elapsed>=.98 and "fade" or (impact and "impact" or "outside"),fmt(lp)))
+        elseif not h.slump then
+            h.slump={}
+            for i in pairs(ride24.targets23) do h.slump[i]=local13(cf,motions[i].com) end
+            h.aim=ride24.aim25(h.slump)
+            log("SLUMP23 pawn="..hex(h.pawn).." begin pelvis="..fmt(lp))
+        end
+    end
+    local report=elapsed>=(h.reportAt or 0)
+    local trace=h.frames<3 or h.frames==9 or report
+    local others={}
+    for _,j in pairs(seats15) do
+        if ride24.same19(h,j,start) and snapshot(j.actor,j.id) and word(j.q.bodies[0]+8)==q.world
+            and word(j.q.bodies[0]+44)==q.shared then others[#others+1]=j.cache end
+    end
+    local dir,peer,dx=ride24.side24(slot,lp,h.id,others)
+    if peer and h.neighbour~=peer.tag then
+        log(string.format("SEAT24 pawn=%s peer=%s slot=%d sec=%.3f dx=%.3f direction=%d",hex(h.pawn),peer.tag,slot,elapsed,dx,dir))
+    end
+    h.neighbour=peer and peer.tag
+    local shared=peer and dx<.34 and math.min(elapsed,peer.age)<1.3
+    local cache={parts={},tag=h.id,time=start,slot=slot,pelvis=lp,age=elapsed}
+    local stats={hits=0,depth=0,peak=0}
+    local lift=.065*clamp19((elapsed-.04)/.24)
+    if not generic and not turret then
+        local function raised(p)
+            return {p[1],p[2],p[3],p[4],.46,p[6],p[7]+lift,p[8],true}
+        end
+        seat,other=raised(seat),raised(other)
+    end
+    local centre=turret and centre18 or {"centre",-.11,.255,-.23,.46,-.165,-.115+lift,.012,true}
+    local out,details,contacts={},{},{}
+    h.armLoaded=h.bearing and dt<.04 and not h.slumpImpact
+    h.bearing=false
+    if not generic and not turret then
+        q.cabin19={floor,slot==2 and seat or other,slot==3 and seat or other,panels14[4],panels14[5],dash,centre}
+    end
+    for _,i in ipairs(ride24.order) do
+        if q.seat.caps[i] then
+        local body,cap=live[i],q.seat.caps[i]
+        local m=motions[i]
+        local bf=transform13(body,m)
+        local com,omega=m.com,m.w
+        if dist(com,cf.o)>(generic and 8 or ((turret or h.hood) and 4 or 3)) then return stop("range_"..i) end
+        if dist(omega,rest)>90 then return stop("spin_"..i) end
+        if not bf or ptr(body+16)~=cap.shape
+            or not accessible(body+0x1a0,28,true) then
+            return stop((core[i] and "torso_" or "limb_")..i)
+        end
+        local a=local13(cf,world13(bf,cap.a))
+        local z=local13(cf,world13(bf,cap.z))
+        if dist(a,lp)>1.4 or dist(z,lp)>1.4 or dist(local13(cf,com),lp)>1.4 then return stop("separation") end
+        local u=ride24.project16(ax,ride24.sub16(ride24.sub16(vel[i],v),ride24.cross16(w,ride24.sub16(com,o))))
+        local part=ride24.shape19(a,z,cap.r,u,m.inertia[3])
+        part.side=dir
+        part.hipX=lp[1]
+        part.turn=slip
+        part.index=i
+        part.core=core[i]
+        part.fresh=elapsed<.65
+        cache.parts[i]=part
+        local spin=ride24.project16(ax,ride24.sub16(omega,w))
+        part.spin=spin
+        local pair=#others>0 and ride24.solve19(part,others,h.id,dt,stats)
+        local nextV,nextW,bottom
+        if generic then
+            if q.seat.marine and i==0 and (h.frames<6 or report) then
+                log(string.format("BOAT_STEP27 pawn=%s t=%.3f pelvis=%s relative=%s spin=%s",hex(h.pawn),elapsed,fmt(lp),fmt(u),fmt(spin)))
+            end
+            if q.seat.fleet then
+                nextV,nextW,bottom=ride24.fleet32.contact(q.seat,i,part,spin,pair,dt,gravity,slip,elapsed,stats)
+            else
+                nextV,nextW,bottom=ride24.contacts26(q.seat,i,part,spin,pair,dt,gravity,slip,elapsed,stats)
+            end
+        else
+        local ledge=turret and i==8 and ride24.ledge24(local13(cf,com),cap.r) or nil
+        local armRest,wheel,bolster=nil,nil,99
+        local rail,ceiling=nil,99
+        bottom=99
+        local rear,front,ls,rs=99,99,99,99
+        local leg=i>=1 and i<=6
+        local low=leg and i~=1 and i~=4
+        local hip=i==0 or i==1 or i==4
+        -- All bones can clear the finite dash.
+        -- Include the shaft of a capsule crossing a panel boundary.
+        local samples=core[i] and 4 or 2
+        for n=0,samples do
+            local tip={}
+            for k=1,3 do tip[k]=a[k]+(z[k]-a[k])*n/samples end
+            if turret then
+                local t=bed18
+                bottom=math.min(bottom,ride24.face16(t[1],tip,cap.r,3,1))
+                if tip[3]<.58 then
+                    ls=math.min(ls,ride24.face16(t[2],tip,cap.r,1,1))
+                    rs=math.min(rs,ride24.face16(t[3],tip,cap.r,1,-1))
+                end
+                if tip[3]<1.424 then front=math.min(front,ride24.face16(t[4],tip,cap.r,2,-1)) end
+                -- A low inner contact on the rounded rail used to push
+                -- the sternum backwards and down while the guide lifted it.
+                if i==11 or i==14 then armRest=ride24.fore25(tip,cap.r,armRest) end
+                if not ledge or tip[2]<-1 or tip[3]>1.31 then rail=ride24.ring22(tip,cap.r,rail) end
+                if tip[3]>1.424 then
+                    bottom=math.min(bottom,ride24.face16(t[4],tip,cap.r,3,1),ride24.face16(t[8],tip,cap.r,3,1))
+                elseif tip[3]>1.12 then
+                    front=math.min(front,ride24.face16(t[8],tip,cap.r,2,-1))
+                end
+                if tip[3]>.28 then bottom=math.min(bottom,ride24.face16(cabin22[7],tip,cap.r,3,1))
+                else rear=math.min(rear,ride24.face16(cabin22[7],tip,cap.r,2,1)) end
+            elseif low then
+                bottom=math.min(bottom,ride24.face16(foot17,tip,cap.r,3,1))
+                front=math.min(front,ride24.face16(toe17,tip,cap.r,2,-1))
+                local base=slot==2 and cabin22[3] or cabin22[4]
+                if tip[3]>=base[7] then
+                    bottom=math.min(bottom,ride24.face16(seat,tip,cap.r,3,1))
+                elseif tip[2]>.225 then
+                    rear=math.min(rear,ride24.face16(base,tip,cap.r,2,1))
+                end
+                if tip[3]>-.112 then bottom=math.min(bottom,ride24.face16(cabin22[5],tip,cap.r,3,1))
+                elseif slot==2 then rs=math.min(rs,ride24.face16(cabin22[5],tip,cap.r,1,-1))
+                else ls=math.min(ls,ride24.face16(cabin22[5],tip,cap.r,1,1)) end
+                if tip[3]<.075 then ceiling=math.min(ceiling,ride24.face16(cabin22[6],tip,cap.r,3,-1)) end
+            else
+                bottom=math.min(bottom,ride24.face16(floor,tip,cap.r,3,1),ride24.face16(seat,tip,cap.r,3,1))
+                if (q.seat.index==2 and tip[1]>-.26) or (q.seat.index==3 and tip[1]<.41) then
+                    bottom=math.min(bottom,ride24.face16(centre,tip,cap.r,3,1),ride24.face16(other,tip,cap.r,3,1))
+                end
+                if hip or i==7 or i==8 then
+                    bolster=math.min(bolster,ride24.bolster25(seat,tip,cap.r) or 99,ride24.bolster25(other,tip,cap.r) or 99)
+                end
+                local bt=back20(tip)
+                rear=math.min(rear,ride24.face16(back,bt,cap.r,2,1),ride24.face16(panels14[7-q.seat.index],bt,cap.r,2,1))
+                if tip[3]>=dash[7] then
+                    bottom=math.min(bottom,ride24.face16(dash,tip,cap.r,3,1))
+                else
+                    front=math.min(front,ride24.face16(dash,tip,cap.r,2,-1))
+                end
+            end
+            if not turret then
+                if i>=7 or i==0 then wheel=ride24.wheel25(tip,cap.r,wheel) end
+                for j=1,2 do
+                    ls=math.min(ls,ride24.face16(cabin22[j],tip,cap.r,1,1))
+                    rs=math.min(rs,ride24.face16(cabin22[j+7],tip,cap.r,1,-1))
+                end
+            end
+            if not turret and tip[2]>.63 and tip[3]>.26 then
+                bottom=math.min(bottom,ride24.face16(hood21,tip,cap.r,3,1))
+            end
+            if not turret and tip[3]>=left17[7] then
+                bottom=math.min(bottom,ride24.face16(left17,tip,cap.r,3,1),ride24.face16(right17,tip,cap.r,3,1))
+            elseif not turret then
+                ls=math.min(ls,ride24.face16(left17,tip,cap.r,1,1))
+                rs=math.min(rs,ride24.face16(right17,tip,cap.r,1,-1))
+            end
+        end
+        local onRamp=bolster<bottom and (a[2]+z[2])*.5<.365
+        bottom=math.min(bottom,bolster)
+        local gap=math.min(bottom,rear,front,ls,rs,ceiling,rail and rail.gap or 99)
+        if low and not turret and math.min(rear,ceiling,ls,rs,front)<.01 then
+            h.legHits=(h.legHits or 0)+1
+        end
+        if trace and not core[i] then contacts[#contacts+1]=string.format("%d:%s",i,gap==99 and "off" or string.format("%.0f",gap*1000)) end
+        local load=math.max(0,math.min(1,(.045-bottom)/.04))
+        local contact=math.max(load,math.min(1,(.03-math.min(rear,front,ls,rs))/.03))
+        local settle=hip and math.max(0,1-elapsed/.32) or (core[i] and startup or 0)
+        nextV,nextW={},{}
+        local slide=clamp19((math.sqrt(u[1]^2+u[2]^2)-.20)/1.3)*(1-settle)
+        local friction=(1-.78*slip)*(1-.48*slide)
+
+        for k=1,3 do
+            local rate=core[i] and (5*contact+startup*16) or 3*contact
+            if core[i] and k==3 then rate=rate+9*contact end
+            nextW[k]=ride24.resist16(spin[k],rate*(1-.65*slip),180,dt)
+            if k<3 then
+                -- Transient damping covers the gap before first cushion contact.
+                local grip=hip and 40 or (core[i] and 18 or (low and not turret and 24 or 7))
+                local limit=hip and 12 or (core[i] and 8 or (low and not turret and 10 or 5))
+                local relief=(shared and k==1) and .32 or 1
+                nextV[k]=ride24.resist16(u[k],relief*(settle*(hip and 43 or 24)+load*grip*friction),
+                    relief*((hip and 85 or 55)*settle+limit*load*friction),dt)
+            else
+                nextV[k]=core[i] and u[k]>0 and ride24.resist16(u[k],startup*34,65*startup,dt) or u[k]
+            end
+        end
+        -- Resist inboard sliding at the cushion edge without returning
+        -- a resting body to a saved pose. Allow outward motion and hard hits.
+        if not turret and not shared and hip and lp[3]<.19 and lp[2]<.44 then
+            local inward=q.seat.index==2 and 1 or -1
+            local edge=inward*(lp[1]-(q.seat.index==2 and -.30 or .45))
+            if edge>0 and nextV[1]*inward>0 then
+                local weight=math.min(1,edge/.09)*friction
+                nextV[1]=ride24.resist16(nextV[1],55*weight,23*weight,dt)
+            end
+        end
+        if turret and h.slump and not h.slumpEnd and ride24.targets23[i] then
+            ride24.guide23(i,h.slump[i],local13(cf,com),elapsed,dt,gravity,nextV,nextW,h.aim)
+        end
+        if turret and h.slump and (not h.slumpEnd or h.cleanFade) then
+            ride24.settle24(i,elapsed,dt,nextV,nextW,slip)
+        end
+        if turret and h.armLoaded and (i==8 or i==7) and slip<.8 and
+            nextV[2]<0 and nextV[2]>-1.15 and lp[3]>.35 then
+            nextV[2]=ride24.resist16(nextV[2],12*(1-slip),4.5,dt)
+        end
+        if pair then
+            for k=1,3 do nextV[k]=nextV[k]+pair[k] end
+        end
+        if not turret then
+            ride24.neck25(stats,i,nextV,nextW,dt)
+            ride24.clear24(i,slot,lp,local13(cf,com),nextV,nextW,elapsed,dt,slip,dir,dx,peer and peer.age)
+        end
+        local vx=nextV[1]+dt*gravity[1]
+        local capV=core[i] and 2.4 or (hip and 1.5 or 1.1)
+        local function correct(d,speed)
+            return math.min(capV,ride24.normal16(d,speed,dt))
+        end
+        nextV[1]=nextV[1]+correct(ls,vx)-correct(rs,-vx)
+        -- Limit only the outward component at a solid sill. The top
+        -- and the open space above it remain available to a rising pelvis.
+        if i==0 and beside and (lowSide or h.sideCross) then
+            local speed=side*(nextV[1]+dt*gravity[1])
+            local time=math.max(0,inside-radius)/math.max(.0001,speed)
+            if h.sideCross or (time<=dt and lp[3]+nextV[3]*time<sill+radius) then
+                local dv=ride24.brake21(inside-radius,speed,dt)
+                nextV[1]=nextV[1]-side*dv
+                if dv>2.4 then
+                    log(string.format("SILL21 pawn=%s sec=%.3f dv=%.2f local_pos=%s",hex(h.pawn),elapsed,dv,fmt(lp)))
+                end
+            end
+        end
+        local vy=nextV[2]+dt*gravity[2]
+        local cy,cz=turret and 1 or bc20,turret and 0 or bs20
+        local push=correct(rear,cy*vy+cz*(nextV[3]+dt*gravity[3]))
+        local barrier=low and not turret and toe17 or wall
+        local old=h.cache and h.cache.parts[i]
+        local swept,held=ride24.sweep21(barrier,part,old,nextV,dt,samples)
+        part.held=held
+        if i==0 and recover then
+            swept=math.min(swept,wall[4]-lp[2]-radius)
+            part.held=true
+        end
+        local stopV=math.max(correct(front,-vy),ride24.brake21(swept,vy+cy*push,dt))
+        if stopV>capV or held then
+            stats.blocks=(stats.blocks or 0)+1
+            stats.impact=math.max(stats.impact or 0,stopV)
+        end
+        nextV[2]=nextV[2]+cy*push-stopV
+        nextV[3]=nextV[3]+cz*push
+        if core[i] and not turret then h.backDepth=math.max(h.backDepth or 0,-rear) end
+        if h.hood and com and lp[2]>.76 and part.lo[2]<hood21[5] and part.hi[2]>.76
+            and part.hi[1]>hood21[2] and part.lo[1]<hood21[3] and part.hi[3]>.28 then
+            local down=nextV[3]+dt*gravity[3]
+            nextV[3]=nextV[3]+math.max(correct(bottom,down),ride24.brake21(part.lo[3]-hood21[7],-down,dt))
+        else
+            local slope=onRamp and .139 or 0
+            local dz=correct(bottom,nextV[3]+dt*gravity[3]-slope*nextV[2])/(1+slope*slope)
+            nextV[3]=nextV[3]+dz
+            nextV[2]=nextV[2]-slope*dz
+        end
+        if ceiling<99 then nextV[3]=nextV[3]-correct(ceiling,-nextV[3]-gravity[3]*dt) end
+        if wheel and ride24.rim25(wheel,nextV,gravity,dt,elapsed)>0 then h.wheel=(h.wheel or 0)+1 end
+        if armRest then
+            ride24.bearing25(h,i,armRest,nextV,nextW,gravity,dt,slip)
+        elseif rail then
+            local normal=rail.n
+            local approach=dot13(normal,nextV)
+            local target=rail.gap<0 and math.min(.34,-rail.gap*8) or -rail.gap/dt
+            local impulse=math.min(4.5,math.max(0,target-approach-dt*dot13(normal,gravity)))
+            if rail.gap<.012 then
+                h.ringHits=(h.ringHits or 0)+1
+                local damp=math.min(.32,dt*15,impulse*.87)*(1-.70*slip)
+                for k=1,3 do nextV[k]=nextV[k]-damp*(nextV[k]-normal[k]*approach) end
+            end
+            for k=1,3 do nextV[k]=nextV[k]+impulse*normal[k] end
+        end
+        if ledge and ride24.support24(ledge,nextV,nextW,gravity,dt,slip)>0 then
+            h.loaded=(h.loaded or 0)+dt
+        end
+        end
+        local dv,dw=ride24.sub16(nextV,u),ride24.sub16(nextW,spin)
+        local result,rot={},{}
+        for k=1,3 do
+            result[k],rot[k]=vel[i][k],omega[k]
+            for j=1,3 do
+                result[k]=result[k]+ax[j][k]*dv[j]
+                rot[k]=rot[k]+ax[j][k]*dw[j]
+            end
+        end
+        if dist(result,rest)>45 or dist(rot,rest)>90 then return stop("output") end
+        out[i]={linear=dist(dv,rest)>1e-5 and result,angular=dist(dw,rest)>1e-5 and rot}
+        if trace and core[i] then
+            details[#details+1]=string.format("b%d gap=%.4f rel=%s dv=%s spin=%s dw=%s",i,bottom,fmt(u),fmt(dv),fmt(spin),fmt(dw))
+        end
+    end
+    end
+    -- Keep only currently supported bodies with an island from accumulating
+    -- inactivity. Release restores ordinary accumulation automatically.
+    if activity>=0 and elapsed>=(h.refreshAt or 0) then
+        for i in pairs(q.seat.caps) do
+            h.resets=(h.resets or 0)+ride24.refresh19(live[i])
+        end
+        h.refreshAt=elapsed+.06
+    end
+    if h.bearing then h.armTime=(h.armTime or 0)+dt end
+    if peer and elapsed>=(h.nextSeat or 0) then
+        log(string.format("SPACE24 pawn=%s sec=%.3f dx=%.3f contacts=%d depth_mm=%.1f pair=%s",
+            hex(h.pawn),elapsed,dx,stats.hits,1000*stats.depth,stats.bones or "-"))
+        h.nextSeat=elapsed+.25
+    end
+    if turret and h.slump and elapsed<2.6 and elapsed>=(h.slumpReport or 0) then
+        log(string.format("SLUMP23 pawn=%s sec=%.3f pelvis=%s chest=%s head=%s ring=%d load_s=%.3f left_s=%.3f right_s=%.3f",
+            hex(h.pawn),elapsed,fmt(lp),fmt(local13(cf,motions[8].com)),fmt(local13(cf,motions[9].com)),h.ringHits or 0,h.loaded or 0,h.leftArm or 0,h.rightArm or 0))
+        h.slumpReport=elapsed+.1
+    end
+    if stats.blocks and (elapsed>=(h.impactAt or 0) or stats.impact>8) then
+        log(string.format("IMPACT21 pawn=%s sec=%.3f panel=%s count=%d dv=%.2f pelvis=%s recovering=%s",
+            hex(h.pawn),elapsed,wall[1],stats.blocks,stats.impact,fmt(lp),tostring(recover)))
+        h.impactAt=elapsed+.15
+    end
+    h.cache=cache
+    -- Commit only after every participating body passes validation.
+    for i in pairs(q.seat.caps) do
+        local change=out[i]
+        if change.linear then ffi.copy(ffi.cast("void*",live[i]+0x1a0),ffi.new("float[3]",change.linear),12) end
+        if change.angular then ffi.copy(ffi.cast("void*",live[i]+0x1b0),ffi.new("float[3]",change.angular),12) end
+    end
+    h.frames,h.elapsed,h.last=h.frames+1,elapsed+dt,nowMs()
+    local cost=h.last-start
+    h.cost=(h.cost or 0)+cost
+    h.worst=math.max(h.worst or 0,cost)
+    h.steps=(h.steps or 0)+1
+    h.early=(h.early or 0)+(stats.early or 0)
+    h.spawn=(h.spawn or 0)+(stats.spawn or 0)
+    h.touch=(h.touch or 0)+stats.hits
+    if stats.depth>(h.depth or 0) then h.deepest=stats.bones end
+    if q.seat.fleet and report then ride24.fleet32.report(q.seat.fleet,h.pawn,elapsed) end
+    if q.seat.fishing and report then
+        log(string.format("HULL31 pawn=%s t=%.2f deck=%d port=%d starboard=%d helm=%d bench=%d back=%d mount=%d stern=%d",
+            hex(h.pawn),elapsed,stats.deck31 or 0,stats.port31 or 0,stats.starboard31 or 0,stats.helm31 or 0,
+            stats.bench31 or 0,stats.back31 or 0,stats.mount31 or 0,stats.stern31 or 0))
+    end
+    h.depth=math.max(h.depth or 0,stats.depth)
+    h.head=math.max(h.head or 0,stats.head or 0)
+    h.torso=math.max(h.torso or 0,stats.torso or 0)
+    h.peak=math.max(h.peak or 0,stats.peak)
+    if report or (moved>.03 and bodyMove<.0001 and not h.stalled) then
+        h.stalled=moved>.03 and bodyMove<.0001
+        log(string.format("DYNAMICS pawn=%s sec=%.2f peak_shear=%.2f slip=%.2f back_mm=%.1f initial_core_contacts=%d ring=%d leg=%d deepest=%s early=%d shared=%s load_s=%.3f",hex(h.pawn),elapsed,h.peakShear,h.maxSlip,1000*(h.backDepth or 0),h.spawn,h.ringHits or 0,h.legHits or 0,h.deepest or "-",h.early,tostring(shared or false),h.loaded or 0))
+        log(string.format("CONTACT25 pawn=%s sec=%.2f head_mm=%.1f torso_mm=%.1f wheel=%d arms_s=%.3f chest_s=%.3f",
+            hex(h.pawn),elapsed,h.head*1000,h.torso*1000,h.wheel or 0,h.armTime or 0,h.loaded or 0))
+        h.wheel,h.head,h.torso=0,0,0
+        h.early=0
+        h.ringHits,h.legHits,h.deepest=0,0,nil
+        h.spawn=0
+        h.peakShear,h.maxSlip,h.backDepth=0,0,0
+        for _,key in ipairs({"bones","matrix"}) do
+            local t=h[key]
+            if t then
+                log(string.format("POSE23 pawn=%s path=%s calls=%d repeats=%d raw_peak_mm=%.1f shadow_peak_mm=%.1f chassis_repeats=%d chassis_peak_mm=%.1f applied=%d shift_mm=%.1f rig=%d full=%d status=%s rebases=%d drift_mm=%.1f spikes=%d",hex(h.pawn),key,t.calls,t.repeats,1000*t.raw,1000*t.lerp,t.chassisRepeats,1000*t.vehicle,t.applied or 0,1000*(t.shift or 0),t.rig or 0,t.full or 0,t.status or "guard",t.rebases or 0,1000*(t.jump or 0),t.spikes or 0))
+                h[key]=nil
+            end
+        end
+        log(string.format("RIDE pawn=%s sec=%.2f mode=%s steps=%d skipped=%d mean_ms=%.3f peak_ms=%.3f resets=%d island=%d peers=%d contacts=%d depth_mm=%.1f pair_dv=%.3f world=%s chassis=%s local_pos=%s stalled=%s",
+            hex(h.pawn),elapsed,mode,h.steps,h.skips or 0,h.cost/h.steps,h.worst,h.resets or 0,activity,#others,h.touch,h.depth*1000,h.peak,fmt(h.lastWorld),fmt(cf.o),fmt(lp),tostring(h.stalled)))
+        h.cost,h.steps,h.worst,h.skips,h.touch,h.depth,h.peak,h.resets=0,0,0,0,0,0,0,0
+        h.reportAt=elapsed+(elapsed<5 and .5 or 2)
+    end
+    if trace then
+        emit("SUPPORT_STEP",h.pawn,string.format("frame=%d dt=%.4f pelvis=%s ",h.frames,dt,fmt(lp))..table.concat(details," ").." limb_mm="..table.concat(contacts,","))
+    end
+end)
+
+local function install()
+    if fcse.size~=20183176 then log("DISABLED: file size");return end
+    local base=addr(fcse.base)
+    if mem.read_u16(base)~=0x5A4D then log("DISABLED: missing MZ");return end
+    local off=mem.read_u32(base+0x3C)
+    if off<0x40 or off>0x1000 then log("DISABLED: PE offset");return end
+    local pe=base+off
+    if mem.read_u32(pe)~=0x4550 or mem.read_u16(pe+4)~=0x14C or mem.read_u32(pe+8)~=0x4AAE9636 or mem.read_u32(pe+0x50)~=0x019E8000 then
+        log("DISABLED: unsupported build");return
+    end
+    if type(fcse.midhook)~="function" then log("DISABLED: missing midhook API");return end
+    water27.loop=mem.read_bytes(base+0xa8b88,34)==bytes("{{sig:0xa8b88:34:x}}")
+        and mem.read_bytes(base+0x494310,8)==bytes("{{sig:0x494310:8:x}}")
+    log("KICK28 loop_signature="..tostring(water27.loop))
+    water27.ok=mem.read_bytes(base+0x64a79,19)==bytes("{{sig:0x64a79:19:x}}")
+        and mem.read_bytes(base+0x330a68,20)==bytes("{{sig:0x330a68:20:x}}")
+        and mem.read_bytes(base+0x3334a0,12)==bytes("{{sig:0x3334a0:12:x}}")
+        and mem.read_bytes(base+0x3334b3,4)==bytes("{{sig:0x3334b3:4:x}}")
+    log("WATER27 grid_signature="..tostring(water27.ok))
+    local count,required_ok=0,true
+    for _,p in ipairs(probes) do
+        local site=p
+        local a=base+site.rva
+        if mem.read_bytes(a,#site.sig)~=site.sig then
+            log("SKIPPED "..site.name.." signature mismatch")
+            if site.required then required_ok=false end
+        else
+            local failed=false
+            local supported,accepted=pcall(fcse.midhook,a,function(c)
+                if failed then return end
+                local worked,why=pcall(site.handler,c)
+                if not worked then
+                    failed=true;ready=false
+                    log("DISABLED probe "..site.name..": "..tostring(why))
+                end
+            end)
+            if supported and accepted then
+                count=count+1
+                log("INSTALLED "..site.name.." RVA="..hex(site.rva))
+            else
+                log("SKIPPED "..site.name.." refused hook")
+                if site.required then required_ok=false end
+            end
+        end
+    end
+    ready=required_ok and supported and count==#probes
+    log(string.format("READY %d/%d mode=%s",count,#probes,ready and "SUPPRESS_VEHICLE" or "TRACE_ONLY"))
+end
+fcse.on("load",install)
